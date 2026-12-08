@@ -603,9 +603,9 @@ def main():
                 assert "| 12 " in st_res.stdout, st_res.stdout
                 print("[PASS] Direct bucket + rootPath Storage Read verified 100% live (DuckDB + milvus-sql, ZERO Snapshot)!")
 
-                # [10/10] Birdwatcher-protocol Direct etcd + MinIO S3 (ZERO Milvus Proxy, ZERO Snapshot, WITH Knowhere HNSW + Tantivy!)
+                # [10/10] Direct Milvus etcd MetaStore + MinIO S3 (ZERO Milvus Proxy, ZERO Snapshot, WITH Knowhere HNSW + Tantivy!)
                 if args.etcd_endpoints.strip():
-                    print("=== [10/10] Verifying Birdwatcher-Protocol Direct etcd + S3 Read (ZERO Proxy, ZERO Snapshot!) ===")
+                    print("=== [10/10] Verifying Direct etcd MetaStore + S3 Read (ZERO Proxy, ZERO Snapshot!) ===")
                     etcd_ep = args.etcd_endpoints.strip()
                     ddb_etcd_cols = run_duckdb_json(
                         args.ext,
@@ -669,7 +669,7 @@ def main():
                     assert "| 12 " in et_res.stdout, et_res.stdout
                     assert '"indexed_searches":1' in et_res.stdout or '"indexed_searches":2' in et_res.stdout, et_res.stdout
                     assert '"bruteforce_fallbacks":0' in et_res.stdout, et_res.stdout
-                    print("[PASS] Birdwatcher-Protocol Direct etcd + S3 Read verified 100% live (ZERO Proxy, ZERO Snapshot, Knowhere HNSW + Tantivy BM25 indexed)!")
+                    print("[PASS] Direct etcd MetaStore + S3 Read verified 100% live (ZERO Proxy, ZERO Snapshot, Knowhere HNSW + Tantivy BM25 indexed)!")
             assert int(cstats["t4_remote_reads"]) > 0, cstats
             assert int(cstats["t4_mem_hits"]) > 0, cstats
             assert int(cstats["tantivy_zero_unpack_opens"]) >= 2, cstats

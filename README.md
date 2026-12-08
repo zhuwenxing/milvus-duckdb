@@ -96,14 +96,14 @@ flowchart TB
 #### 1. Direct `bucket` + `rootPath` Storage Reading (Zero Proxy, Zero Snapshot — Recommended)
 
 Point directly at your Milvus 3.0 object-storage `bucket` + `rootPath` (`minio.rootPath`, e.g. `s3://my-bucket/files`). Choose your metadata mode:
-- **Birdwatcher-Protocol Direct `etcd` + Storage (Zero Milvus Proxy, Zero Snapshot, Full Indexes)**: Pass `ETCD_ENDPOINTS` (`http://etcd:2379`). Reads Milvus 3.0's `db-info`, `collection-info`, `fields`, `datacoord-meta/s/` (`manifest_path`), `datacoord-meta/deltalog/`, and `field-index`/`segment-index` directly from etcd v3 — delivering exact logical schemas, active-only segments (zero S3 `ListObjects`, zero pre-compaction duplicates), L0 tombstones, and **full Knowhere HNSW/IVF/DISKANN + Tantivy `INVERTED`/BM25 index acceleration** without ever touching Milvus Proxy!
+- **Direct `etcd` MetaStore + Storage (Zero Milvus Proxy, Zero Snapshot, Full Indexes)**: Pass `ETCD_ENDPOINTS` (`http://etcd:2379`). Reads Milvus 3.0's `db-info`, `collection-info`, `fields`, `datacoord-meta/s/` (`manifest_path`), `datacoord-meta/deltalog/`, and `field-index`/`segment-index` directly from etcd v3 — delivering exact logical schemas, active-only segments (zero S3 `ListObjects`, zero pre-compaction duplicates), L0 tombstones, and **full Knowhere HNSW/IVF/DISKANN + Tantivy `INVERTED`/BM25 index acceleration** without ever touching Milvus Proxy!
 - **Pure S3/MinIO Only (Zero Proxy & Zero etcd)**: Omit both `ETCD_ENDPOINTS` and `MILVUS_ENDPOINT` to scan `{rootPath}/insert_log/` directly.
 - **Optional Proxy Metadata Assist**: Or pass `MILVUS_ENDPOINT` for read-only `DescribeCollection` + `DescribeSegments` filtering (still zero Snapshot).
 
 ```sql
 -- Mount the entire Milvus 3.0 storage root via etcd + S3 (ZERO Milvus Proxy, ZERO Snapshot!)
 ATTACH STORAGE 's3://my-bucket/files' AS lake (
-    ETCD_ENDPOINTS  = 'http://etcd:2379',        -- Birdwatcher protocol (auto-discovers etcd.rootPath!)
+    ETCD_ENDPOINTS  = 'http://etcd:2379',        -- direct etcd MetaStore (auto-discovers etcd.rootPath!)
     -- ETCD_ROOT_PATH = 'by-dev',                -- optional override
     S3_ENDPOINT     = 'http://minio:9000',
     S3_ACCESS_KEY   = 'minioadmin',
@@ -196,7 +196,7 @@ LOAD './dist/milvus.duckdb_extension';
 -- 1. Discover collections directly under Milvus bucket + rootPath (ZERO Proxy, ZERO Snapshot!)
 SELECT * FROM milvus_storage_collections(
     's3://my-bucket/files',
-    etcd_endpoints := 'http://etcd:2379',        -- Birdwatcher protocol (or omit for pure S3-only)
+    etcd_endpoints := 'http://etcd:2379',        -- direct etcd MetaStore (or omit for pure S3-only)
     s3_endpoint := 'http://minio:9000',
     s3_access_key := 'minioadmin',
     s3_secret_key := 'minioadmin',

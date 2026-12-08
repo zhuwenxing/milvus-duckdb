@@ -1,9 +1,10 @@
-//! Birdwatcher-protocol direct Milvus 3.0 etcd metadata reader —
+//! Direct Milvus 3.0 etcd MetaStore reader —
 //! **ZERO Milvus Proxy, ZERO QueryNode/DataCoord load, ZERO Snapshot required!**
 //!
 //! Connects directly to Milvus's etcd v3 HTTP/JSON gateway (`POST /v3/kv/range`,
 //! standard on port `2379`) and decodes Milvus 3.0 protobuf metadata using the exact
-//! key layout used by Milvus RootCoord/DataCoord and `milvus-io/birdwatcher`:
+//! RootCoord/DataCoord etcd key layout (the same metadata layout inspected by Milvus
+//! diagnostic tools such as `birdwatcher`):
 //!
 //! - `<etcd_root>/meta/root-coord/database/db-info/<db_id>` -> `etcdpb.DatabaseInfo`
 //! - `<etcd_root>/meta/root-coord/database/collection-info/<db_id>/<col_id>` -> `etcdpb.CollectionInfo`
@@ -37,7 +38,7 @@ use crate::storage_root::{DiscoveredCollection, StorageCollectionTarget};
 /// Milvus legacy rootcoord suffix-snapshot tombstone marker (`0xE2 0x9B 0xBC`).
 const LEGACY_TOMBSTONE: [u8; 3] = [0xE2, 0x9B, 0xBC];
 
-/// Configuration for direct Birdwatcher-protocol Milvus 3.0 etcd metadata reads.
+/// Configuration for direct Milvus 3.0 etcd MetaStore reads.
 #[derive(Debug, Clone)]
 pub struct EtcdMetaConfig {
     /// One or more etcd v3 HTTP endpoints (e.g. `http://127.0.0.1:2379`).
@@ -488,10 +489,10 @@ fn prefix_range_end(prefix: &[u8]) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Public Birdwatcher-Protocol Etcd Metadata Resolver
+// Public Direct Milvus Etcd MetaStore Resolver
 // ---------------------------------------------------------------------------
 
-/// Direct Milvus 3.0 etcd + object-storage catalog resolver (Birdwatcher protocol).
+/// Direct Milvus 3.0 etcd MetaStore + object-storage catalog resolver.
 pub struct EtcdMetaResolver;
 
 struct EtcdCollectionMeta {

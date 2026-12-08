@@ -10,10 +10,10 @@
 
 ### 1. Direct Storage Root Mounting (`ATTACH STORAGE`) — Zero Proxy & Zero Snapshot
 
-Mount an entire Milvus 3.0 storage root (`s3://<bucket>/<rootPath>`, `minio://...`, `gs://...`, or local directory) directly as a DataFusion schema — with **zero Snapshot creation** and (via Birdwatcher-protocol `ETCD_ENDPOINTS` or pure S3-only mode) **zero Milvus Proxy dependency**:
+Mount an entire Milvus 3.0 storage root (`s3://<bucket>/<rootPath>`, `minio://...`, `gs://...`, or local directory) directly as a DataFusion schema — with **zero Snapshot creation** and (via direct etcd MetaStore `ETCD_ENDPOINTS` or pure S3-only mode) **zero Milvus Proxy dependency**:
 
 ```sql
--- Recommended (Birdwatcher protocol): direct etcd + S3 — zero Proxy, zero Snapshot, full Knowhere + Tantivy indexes!
+-- Recommended: direct etcd MetaStore + S3 — zero Proxy, zero Snapshot, full Knowhere + Tantivy indexes!
 ATTACH STORAGE 's3://my-bucket/files' AS lake (
     ETCD_ENDPOINTS  = 'http://etcd:2379',         -- comma-separated etcd v3 endpoints (auto-discovers etcd.rootPath!)
     ETCD_ROOT_PATH  = 'by-dev',                   -- optional explicit etcd.rootPath override
@@ -39,7 +39,7 @@ DETACH lake;
 > `ATTACH 's3://<bucket>/<rootPath>' AS lake (...)` (without the `STORAGE` keyword) automatically routes to `ATTACH STORAGE` whenever the URI is a storage location rather than `milvus://`.
 >
 > **Three Direct-Storage Metadata Modes**:
-> 1. **`ETCD_ENDPOINTS` (Birdwatcher protocol — Zero Proxy, Zero Snapshot, Full Indexes)**: Reads `root-coord/database/collection-info`, `fields`, `datacoord-meta/s/` (`manifest_path`), `datacoord-meta/deltalog/`, and `field-index`/`segment-index` directly from etcd v3 `/v3/kv/range`. Eliminates S3 `ListObjects`, excludes pre-compaction `Dropped` (`state = 6`) segments, and loads published Knowhere (`v0` `index_files/`, `v1` `index_v1/`, `v2` `_index/`) + Tantivy indexes directly.
+> 1. **`ETCD_ENDPOINTS` (Direct etcd MetaStore — Zero Proxy, Zero Snapshot, Full Indexes)**: Reads `root-coord/database/collection-info`, `fields`, `datacoord-meta/s/` (`manifest_path`), `datacoord-meta/deltalog/`, and `field-index`/`segment-index` directly from etcd v3 `/v3/kv/range`. Eliminates S3 `ListObjects`, excludes pre-compaction `Dropped` (`state = 6`) segments, and loads published Knowhere (`v0` `index_files/`, `v1` `index_v1/`, `v2` `_index/`) + Tantivy indexes directly.
 > 2. **`MILVUS_ENDPOINT` (Read-Only Proxy Metadata — Zero Snapshot)**: Calls `DescribeCollection` + `POST /v2/vectordb/segments/describe` to resolve logical names and exclude `Dropped` segments.
 > 3. **Pure S3-Only (Neither `ETCD_ENDPOINTS` nor `MILVUS_ENDPOINT`)**: Lists `{rootPath}/insert_log/` and `{rootPath}/delta_log/` directly; falls back to existing snapshot schema hints or physical manifest columns (`col_<id>`).
 
@@ -102,7 +102,7 @@ LOCATION '<uri>'
 [OPTIONS (
     'collection'       'articles',          -- for s3://<bucket>/<rootPath> direct storage roots
     'collection_id'    '470979690970419092',-- alternative numeric collection ID selector
-    'etcd_endpoints'   'http://etcd:2379',  -- Birdwatcher-protocol direct etcd metadata (zero Proxy!)
+    'etcd_endpoints'   'http://etcd:2379',  -- direct etcd MetaStore (zero Proxy!)
     'etcd_root_path'   'by-dev',            -- optional etcd.rootPath (auto-discovered if omitted)
     'milvus_endpoint'  'http://milvus:19530', -- alternative read-only Proxy metadata + active-segment filter
     'db_name'          'default',
@@ -280,9 +280,9 @@ All remote-capable table functions accept optional S3 overrides (when omitted, s
 ### 2. StorageV3 Scan & Inspection Table Functions
 
 - **`milvus_storage_collections(root_uri, milvus_endpoint := '', db_name := 'default', token := '', s3_* := ..., etcd_endpoints := '', etcd_root_path := '', etcd_username := '', etcd_password := '')`**
-  - Discovers all StorageV3 collections directly under `s3://<bucket>/<rootPath>` (or via Birdwatcher-protocol `etcd_endpoints` with zero Proxy and zero S3 listing) without creating a Snapshot. Returns `(collection_id, collection_name, segment_count, delta_log_count, max_manifest_version, has_schema, schema_source)`.
+  - Discovers all StorageV3 collections directly under `s3://<bucket>/<rootPath>` (or via direct etcd MetaStore `etcd_endpoints` with zero Proxy and zero S3 listing) without creating a Snapshot. Returns `(collection_id, collection_name, segment_count, delta_log_count, max_manifest_version, has_schema, schema_source)`.
 - **`milvus_storage_scan(root_uri, collection := '', collection_id := 0, milvus_endpoint := '', db_name := 'default', token := '', apply_deletes := true, include_system := false, pk_column := '', ts_column := '', s3_* := ..., etcd_endpoints := '', etcd_root_path := '', etcd_username := '', etcd_password := '')`**
-  - Parallel (`claim_batch`) multi-segment StorageV3 scan directly from `s3://<bucket>/<rootPath>` (zero Snapshot created!), supporting Birdwatcher-protocol `etcd_endpoints` (zero Proxy + full index metadata + exact active segments), optional `milvus_endpoint`, or pure S3-only mode, with DuckDB 2.0 filter/projection pushdown, Vortex ZoneMap + Tantivy `INVERTED` pruning, TEXT LOB decoding, and L0 + `_delta` tombstones.
+  - Parallel (`claim_batch`) multi-segment StorageV3 scan directly from `s3://<bucket>/<rootPath>` (zero Snapshot created!), supporting direct etcd MetaStore `etcd_endpoints` (zero Proxy + full index metadata + exact active segments), optional `milvus_endpoint`, or pure S3-only mode, with DuckDB 2.0 filter/projection pushdown, Vortex ZoneMap + Tantivy `INVERTED` pruning, TEXT LOB decoding, and L0 + `_delta` tombstones.
 - **`milvus_scan(snapshot_path, apply_deletes := true, include_system := false, pk_column := '', ts_column := '', s3_* := ...)`**
   - Parallel (`claim_batch`) multi-segment Snapshot v6+ OCF scan with DuckDB 2.0 filter/projection pushdown, Vortex ZoneMap + Tantivy `INVERTED` pruning, TEXT LOB decoding, and L0 + `_delta` tombstones.
 - **`milvus_segment_scan(segment_path, manifest_ver := 1, apply_deletes := true, pk_column := '', ts_column := '', s3_* := ...)`**

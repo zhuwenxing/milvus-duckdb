@@ -49,7 +49,7 @@ pub struct MilvusTableConfig {
     /// Optional Milvus REST v2 endpoint used ONLY for lightweight schema/ID metadata lookup
     /// when reading directly from `s3://bucket/rootPath` (never creates a Snapshot).
     pub milvus_endpoint: Option<String>,
-    /// Optional Birdwatcher-protocol etcd v3 endpoints (comma-separated, e.g. `http://etcd:2379`)
+    /// Optional Milvus etcd v3 MetaStore endpoints (comma-separated, e.g. `http://etcd:2379`)
     /// for 100% Proxy-free direct StorageV3 + Knowhere/Tantivy index reads.
     pub etcd_endpoints: Option<String>,
     /// Optional Milvus `etcd.rootPath` (auto-discovered from etcd if omitted).

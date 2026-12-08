@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-- **Birdwatcher-Protocol Direct `etcd` + Object-Storage Reading (Zero Milvus Proxy, Zero Snapshot, Full Indexes)**:
+- **Direct Milvus `etcd` MetaStore + Object-Storage Reading (Zero Milvus Proxy, Zero Snapshot, Full Indexes)**:
   - `EtcdMetaResolver` (`crates/milvus-reader-core/src/etcd_meta.rs`) connecting read-only to etcd v3 HTTP/JSON (`/v3/kv/range` + optional `/v3/auth/authenticate`) with automatic `etcd.rootPath` discovery and pure-Rust `prost` decoding of Milvus 3.0 `DatabaseInfo`, `CollectionInfo`, `FieldSchema`, `SegmentInfo` (`manifest_path`), separated `datacoord-meta/deltalog` `FieldBinlog`, `FieldIndex`, and `SegmentIndex` across all 3 `IndexStorePathVersion` layouts (`v0` `index_files/`, `v1` `index_v1/`, `v2` `_index/`).
   - Exposed via `ETCD_ENDPOINTS` / `ETCD_ROOT_PATH` / `ETCD_USERNAME` / `ETCD_PASSWORD` in `milvus-sql` (`ATTACH STORAGE`, `CREATE EXTERNAL TABLE`) and DuckDB (`milvus_storage_collections`, `milvus_storage_scan`), verified live with Knowhere HNSW + Tantivy `INVERTED`/BM25 index acceleration and zero Proxy traffic.
 - **Direct Milvus 3.0 `bucket` + `rootPath` Storage Reading (Zero Snapshot Required)**:

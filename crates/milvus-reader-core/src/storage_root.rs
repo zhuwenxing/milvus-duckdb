@@ -121,7 +121,7 @@ impl StorageRootResolver {
     }
 
     /// Discover all StorageV3 collections under `root_uri`, optionally using direct
-    /// Birdwatcher-protocol Milvus etcd metadata (**zero Milvus Proxy, zero Snapshot**).
+    /// Milvus etcd MetaStore metadata (**zero Milvus Proxy, zero Snapshot**).
     pub async fn list_collections_with_etcd(
         root_uri: &str,
         opts: &StorageOptions,
@@ -203,7 +203,7 @@ impl StorageRootResolver {
     }
 
     /// Resolve a specific collection from `root_uri`, optionally using direct
-    /// Birdwatcher-protocol Milvus etcd metadata (**zero Milvus Proxy, zero Snapshot,
+    /// Milvus etcd MetaStore metadata (**zero Milvus Proxy, zero Snapshot,
     /// full Knowhere & Tantivy index metadata**).
     pub async fn resolve_collection_with_etcd(
         root_uri: &str,
