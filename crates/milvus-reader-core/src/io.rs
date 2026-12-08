@@ -176,6 +176,34 @@ impl StorageClient {
         let meta = self.store.head(&path).await?;
         Ok(meta.size)
     }
+
+    /// List all object keys under `relative_prefix`, returning paths relative to
+    /// this `StorageClient`'s `root_prefix`.
+    pub async fn list_prefix(&self, relative_prefix: &str) -> Result<Vec<String>> {
+        use futures::TryStreamExt;
+        let prefix = self.resolve(relative_prefix);
+        let prefix_opt = if prefix.as_ref().is_empty() {
+            None
+        } else {
+            Some(&prefix)
+        };
+        let mut stream = self.store.list(prefix_opt);
+        let strip = if self.root_prefix.is_empty() {
+            None
+        } else {
+            Some(format!("{}/", self.root_prefix.trim_matches('/')))
+        };
+        let mut out = Vec::new();
+        while let Some(meta) = stream.try_next().await? {
+            let key = meta.location.to_string();
+            let rel = match &strip {
+                Some(p) => key.strip_prefix(p.as_str()).unwrap_or(&key).to_string(),
+                None => key,
+            };
+            out.push(rel);
+        }
+        Ok(out)
+    }
 }
 
 /// Parse Milvus 3.0 object storage URIs into `(bucket, key_prefix, optional_endpoint)`:

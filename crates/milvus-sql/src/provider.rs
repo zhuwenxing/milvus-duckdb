@@ -24,9 +24,10 @@ use datafusion::physical_plan::{
 };
 use futures::{StreamExt, stream};
 use milvus_reader_core::{
-    CmpOp, FilterExpr, LiteralValue, LiveMilvusConfig, LiveMilvusResolver, SegmentScanOptions,
-    SnapshotLease, SnapshotOcfResolver, StorageClient, StorageOptions, StorageV3Manifest,
-    TwoPhaseSegmentReader,
+    CmpOp, FilterExpr, LiteralValue, LiveMilvusConfig, LiveMilvusResolver, MilvusRestConfig,
+    SegmentScanOptions, SnapshotLease, SnapshotOcfResolver, StorageClient, StorageCollectionTarget,
+    StorageOptions, StorageRootResolver, StorageV3Manifest, TwoPhaseSegmentReader,
+    is_insert_log_collection_uri,
 };
 
 /// Connection & table options for `CREATE EXTERNAL TABLE ... STORED AS MILVUS`.
@@ -41,6 +42,14 @@ pub struct MilvusTableConfig {
     pub token: Option<String>,
     pub snapshot_name: Option<String>,
     pub ttl_seconds: i64,
+    /// Optional numeric Milvus collection ID when reading directly from `s3://bucket/rootPath`.
+    pub collection_id: Option<i64>,
+    /// Optional logical collection name when reading directly from `s3://bucket/rootPath`.
+    pub collection_name: Option<String>,
+    /// Optional Milvus REST v2 endpoint used ONLY for lightweight schema/ID metadata lookup
+    /// when reading directly from `s3://bucket/rootPath` (never creates a Snapshot).
+    pub milvus_endpoint: Option<String>,
+    pub db_name: String,
     pub storage_options: StorageOptions,
 }
 
@@ -84,6 +93,10 @@ impl MilvusTableConfig {
             token: get("token"),
             snapshot_name: get("snapshot_name"),
             ttl_seconds: get_i64("ttl_seconds", 300),
+            collection_id: get("collection_id").and_then(|s| s.parse::<i64>().ok()),
+            collection_name: get("collection").or_else(|| get("collection_name")),
+            milvus_endpoint: get("milvus_endpoint"),
+            db_name: get("db_name").unwrap_or_else(|| "default".into()),
             storage_options,
         })
     }
@@ -180,24 +193,118 @@ impl MilvusTableProvider {
             });
         }
 
-        // Single StorageV3 segment directory
+        // Direct Milvus Storage Root (`s3://<bucket>/<rootPath>` with collection_id/collection,
+        // OR `.../insert_log/<collection_id>`) — ZERO Snapshot required!
+        if cfg.collection_id.is_some()
+            || cfg.collection_name.is_some()
+            || is_insert_log_collection_uri(&location)
+        {
+            let target = if let Some(cid) = cfg.collection_id {
+                StorageCollectionTarget::ById(cid)
+            } else if let Some(ref cname) = cfg.collection_name {
+                StorageCollectionTarget::ByName(cname.clone())
+            } else {
+                StorageCollectionTarget::Auto
+            };
+            let milvus_meta = cfg.milvus_endpoint.as_ref().map(|ep| {
+                MilvusRestConfig::new(ep)
+                    .with_db(&cfg.db_name)
+                    .with_token(cfg.token.clone())
+            });
+            let (client, snapshot) = StorageRootResolver::resolve_collection(
+                &location,
+                target,
+                &cfg.storage_options,
+                milvus_meta.as_ref(),
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            return Self::from_resolved_snapshot(
+                name,
+                location,
+                &client,
+                &snapshot,
+                cfg.pk_column.clone(),
+                cfg.ts_column.clone(),
+                cfg.apply_deletes,
+                cfg.include_system,
+            )
+            .await;
+        }
+
+        // Single StorageV3 segment directory; if no _metadata/manifest-<ver>.avro exists directly,
+        // automatically fall back to StorageRootResolver (e.g. `s3://bucket/files` with 1 collection).
         let client = StorageClient::open(&location, &cfg.storage_options)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let manifest = StorageV3Manifest::load(&client, "", cfg.manifest_ver)
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let reader = TwoPhaseSegmentReader::open(&client, manifest, &[])
-            .await
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let schema = reader.schema();
+        if let Ok(manifest) = StorageV3Manifest::load(&client, "", cfg.manifest_ver).await {
+            let reader = TwoPhaseSegmentReader::open(&client, manifest, &[])
+                .await
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let schema = reader.schema();
+            return Ok(Self {
+                name,
+                location,
+                schema,
+                segments: Arc::new(vec![reader]),
+                pk_column: cfg.pk_column.clone(),
+                ts_column: cfg.ts_column.clone(),
+                apply_deletes: cfg.apply_deletes,
+                _lease: None,
+            });
+        }
+
+        let milvus_meta = cfg.milvus_endpoint.as_ref().map(|ep| {
+            MilvusRestConfig::new(ep)
+                .with_db(&cfg.db_name)
+                .with_token(cfg.token.clone())
+        });
+        let (root_client, snapshot) = StorageRootResolver::resolve_collection(
+            &location,
+            StorageCollectionTarget::Auto,
+            &cfg.storage_options,
+            milvus_meta.as_ref(),
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Self::from_resolved_snapshot(
+            name,
+            location,
+            &root_client,
+            &snapshot,
+            cfg.pk_column.clone(),
+            cfg.ts_column.clone(),
+            cfg.apply_deletes,
+            cfg.include_system,
+        )
+        .await
+    }
+
+    /// Construct a [`MilvusTableProvider`] directly from a resolved [`CollectionSnapshot`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn from_resolved_snapshot(
+        name: String,
+        location: String,
+        client: &StorageClient,
+        snapshot: &milvus_reader_core::CollectionSnapshot,
+        pk_override: Option<String>,
+        ts_column: Option<String>,
+        apply_deletes: bool,
+        include_system: bool,
+    ) -> DfResult<Self> {
+        let (readers, inferred_pk) =
+            open_snapshot_readers(client, snapshot, pk_override, include_system).await?;
+        let schema = readers
+            .first()
+            .map(|r| r.schema())
+            .ok_or_else(|| DataFusionError::Execution("Milvus collection has 0 segments".into()))?;
         Ok(Self {
             name,
             location,
             schema,
-            segments: Arc::new(vec![reader]),
-            pk_column: cfg.pk_column.clone(),
-            ts_column: cfg.ts_column.clone(),
-            apply_deletes: cfg.apply_deletes,
+            segments: Arc::new(readers),
+            pk_column: inferred_pk,
+            ts_column,
+            apply_deletes,
             _lease: None,
         })
     }

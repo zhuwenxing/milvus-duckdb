@@ -36,7 +36,9 @@ use datafusion::catalog::{MemorySchemaProvider, SchemaProvider};
 use datafusion::common::{DataFusionError, Result as DfResult};
 use datafusion::datasource::TableProvider;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use milvus_reader_core::{MilvusRestClient, MilvusRestConfig};
+use milvus_reader_core::{
+    MilvusRestClient, MilvusRestConfig, StorageCollectionTarget, StorageRootResolver,
+};
 use tokio::sync::RwLock;
 
 use crate::ddl::{
@@ -206,6 +208,11 @@ impl MilvusSqlEngine {
                     alias,
                     options,
                 } => return self.exec_attach(&uri, &alias, options).await,
+                MilvusDdl::AttachStorage {
+                    uri,
+                    alias,
+                    options,
+                } => return self.exec_attach_storage(&uri, &alias, options).await,
                 MilvusDdl::DetachMilvus { alias } => return self.exec_detach(&alias).await,
                 MilvusDdl::CreateMilvusTable {
                     name,
@@ -478,10 +485,135 @@ impl MilvusSqlEngine {
         Ok(vec![batch])
     }
 
+    /// Mount an entire Milvus 3.0 storage root (`s3://<bucket>/<rootPath>` or local path)
+    /// directly as a DataFusion schema `<alias>` — ZERO Snapshot created!
+    async fn exec_attach_storage(
+        &self,
+        uri: &str,
+        alias: &str,
+        options: HashMap<String, String>,
+    ) -> DfResult<Vec<RecordBatch>> {
+        let cfg = MilvusTableConfig::from_location_and_options(uri, &options)?;
+        let milvus_meta = cfg.milvus_endpoint.as_ref().map(|ep| {
+            MilvusRestConfig::new(ep)
+                .with_db(&cfg.db_name)
+                .with_token(cfg.token.clone())
+        });
+
+        let discovered = StorageRootResolver::list_collections(
+            uri,
+            &cfg.storage_options,
+            milvus_meta.as_ref(),
+        )
+        .await
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let catalog = self.ctx.catalog("datafusion").ok_or_else(|| {
+            DataFusionError::Internal("default datafusion catalog missing".into())
+        })?;
+        let schema_provider: Arc<dyn SchemaProvider> = match catalog.schema(alias) {
+            Some(existing) => existing,
+            None => {
+                let mem = Arc::new(MemorySchemaProvider::new());
+                catalog.register_schema(alias, Arc::clone(&mem) as Arc<dyn SchemaProvider>)?;
+                mem
+            }
+        };
+
+        let mut col_ids = Vec::with_capacity(discovered.len());
+        let mut table_names = Vec::with_capacity(discovered.len());
+        let mut seg_counts = Vec::with_capacity(discovered.len());
+        let mut delta_counts = Vec::with_capacity(discovered.len());
+        let mut schema_sources = Vec::with_capacity(discovered.len());
+
+        let include_dropped = options
+            .get("include_dropped")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+            .unwrap_or(false);
+
+        for item in &discovered {
+            // When connected to Milvus metadata, skip orphaned dropped collections awaiting GC
+            // unless explicitly requested via `include_dropped = true`.
+            if milvus_meta.is_some() && !include_dropped && item.schema_source != "milvus_metadata" {
+                continue;
+            }
+            let (client, snapshot) = match StorageRootResolver::resolve_collection(
+                uri,
+                StorageCollectionTarget::ById(item.collection_id),
+                &cfg.storage_options,
+                milvus_meta.as_ref(),
+            )
+            .await
+            {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            };
+
+            let tbl_short = item.collection_name.clone();
+            let qualified = format!("{alias}.{tbl_short}");
+            let provider = match MilvusTableProvider::from_resolved_snapshot(
+                qualified.clone(),
+                uri.to_string(),
+                &client,
+                &snapshot,
+                cfg.pk_column.clone(),
+                cfg.ts_column.clone(),
+                cfg.apply_deletes,
+                cfg.include_system,
+            )
+            .await
+            {
+                Ok(p) => Arc::new(p),
+                Err(_) => continue,
+            };
+
+            let _ = schema_provider.deregister_table(&tbl_short);
+            schema_provider.register_table(
+                tbl_short,
+                Arc::clone(&provider) as Arc<dyn TableProvider>,
+            )?;
+            self.tables
+                .write()
+                .await
+                .insert(qualified.to_ascii_lowercase(), provider);
+
+            col_ids.push(item.collection_id);
+            table_names.push(qualified);
+            seg_counts.push(item.segment_count as i64);
+            delta_counts.push(item.delta_log_count as i64);
+            schema_sources.push(item.schema_source);
+        }
+
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("table_name", DataType::Utf8, false),
+            Field::new("collection_id", DataType::Int64, false),
+            Field::new("segments", DataType::Int64, false),
+            Field::new("delta_logs", DataType::Int64, false),
+            Field::new("schema_source", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            out_schema,
+            vec![
+                Arc::new(StringArray::from(table_names)),
+                Arc::new(Int64Array::from(col_ids)),
+                Arc::new(Int64Array::from(seg_counts)),
+                Arc::new(Int64Array::from(delta_counts)),
+                Arc::new(StringArray::from(schema_sources)),
+            ],
+        )?;
+        Ok(vec![batch])
+    }
+
     async fn exec_detach(&self, alias: &str) -> DfResult<Vec<RecordBatch>> {
         let key = alias.to_ascii_lowercase();
-        let removed = self.catalogs.write().await.remove(&key).is_some();
+        let removed_cat = self.catalogs.write().await.remove(&key).is_some();
         let prefix = format!("{key}.");
+        let before_snap = self.tables.read().await.len();
+        self.tables
+            .write()
+            .await
+            .retain(|k, _| !k.starts_with(&prefix));
+        let removed_snap = self.tables.read().await.len() < before_snap;
         self.live_tables
             .write()
             .await
@@ -497,7 +629,7 @@ impl MilvusSqlEngine {
             schema,
             vec![
                 Arc::new(StringArray::from(vec![alias])),
-                Arc::new(BooleanArray::from(vec![removed])),
+                Arc::new(BooleanArray::from(vec![removed_cat || removed_snap])),
             ],
         )?;
         Ok(vec![batch])

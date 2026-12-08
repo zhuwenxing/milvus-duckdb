@@ -59,6 +59,7 @@ impl MilvusRestConfig {
 pub struct CollectionDescription {
     pub db_name: String,
     pub collection_name: String,
+    pub collection_id: i64,
     pub primary_key: Option<String>,
     pub auto_id: bool,
     pub enable_dynamic_field: bool,
@@ -69,6 +70,7 @@ pub struct CollectionDescription {
 
 #[derive(Debug, Clone)]
 pub struct DescribedField {
+    pub field_id: i64,
     pub name: String,
     pub milvus_type: String,
     pub is_primary: bool,
@@ -76,6 +78,61 @@ pub struct DescribedField {
     pub nullable: bool,
     pub dim: Option<i32>,
     pub max_length: Option<i32>,
+    pub analyzer_params: Option<String>,
+}
+
+impl CollectionDescription {
+    /// Convert REST v2 `DescribeCollection` metadata into a [`crate::schema::MilvusSchema`]
+    /// so StorageV3 segments under `s3://<bucket>/<rootPath>/insert_log/<collection_id>/`
+    /// can be decoded to logical field names & types without creating a Snapshot.
+    pub fn to_milvus_schema(&self) -> crate::schema::MilvusSchema {
+        use crate::schema::{MilvusDataType, MilvusField, MilvusSchema};
+
+        let fields: Vec<MilvusField> = self
+            .fields
+            .iter()
+            .map(|f| {
+                let data_type = match f.milvus_type.as_str() {
+                    "Bool" => MilvusDataType::Bool,
+                    "Int8" => MilvusDataType::Int8,
+                    "Int16" => MilvusDataType::Int16,
+                    "Int32" => MilvusDataType::Int32,
+                    "Int64" => MilvusDataType::Int64,
+                    "Float" => MilvusDataType::Float,
+                    "Double" => MilvusDataType::Double,
+                    "String" => MilvusDataType::String,
+                    "VarChar" => MilvusDataType::VarChar,
+                    "Text" => MilvusDataType::Text,
+                    "JSON" => MilvusDataType::Json,
+                    "Geometry" => MilvusDataType::Geometry,
+                    "Timestamptz" => MilvusDataType::Timestamptz,
+                    "Array" => MilvusDataType::Array,
+                    "BinaryVector" => MilvusDataType::BinaryVector,
+                    "FloatVector" => MilvusDataType::FloatVector,
+                    "Float16Vector" => MilvusDataType::Float16Vector,
+                    "BFloat16Vector" => MilvusDataType::BFloat16Vector,
+                    "SparseFloatVector" => MilvusDataType::SparseFloatVector,
+                    "Int8Vector" => MilvusDataType::Int8Vector,
+                    _ => MilvusDataType::VarChar,
+                };
+                MilvusField {
+                    field_id: f.field_id,
+                    name: f.name.clone(),
+                    data_type,
+                    is_primary_key: f.is_primary,
+                    is_dynamic: false,
+                    nullable: f.nullable,
+                    dim: f.dim.map(|d| d as usize),
+                    element_type: None,
+                    external_field: None,
+                    default_value: None,
+                    analyzer_params: f.analyzer_params.clone(),
+                }
+            })
+            .collect();
+
+        MilvusSchema { fields }
+    }
 }
 
 /// Column definition for `CREATE TABLE` -> `/v2/vectordb/collections/create`.
@@ -99,6 +156,28 @@ pub struct CreateCollectionSpec {
     pub fields: Vec<CreateFieldSpec>,
     pub enable_dynamic_field: bool,
     pub auto_index: bool,
+}
+
+/// Segment lifecycle metadata returned by `POST /v2/vectordb/segments/describe`.
+#[derive(Debug, Clone)]
+pub struct SegmentMetaInfo {
+    pub segment_id: i64,
+    pub collection_id: i64,
+    pub partition_id: i64,
+    pub num_rows: i64,
+    /// `commonpb.SegmentState`: 2=Growing, 3=Sealed, 4=Flushed, 5=Flushing, 6=Dropped.
+    pub state: i32,
+    /// `datapb.SegmentLevel`: 0=Legacy, 1=L0, 2=L1, 3=L2.
+    pub level: i32,
+    pub is_sorted: bool,
+}
+
+impl SegmentMetaInfo {
+    /// Returns `true` for live sealed/flushed data segments (excluding `Dropped`
+    /// pre-compaction segments awaiting Milvus GC and L0 delete-only segments).
+    pub fn is_active_data_segment(&self) -> bool {
+        matches!(self.state, 3 | 4 | 5) && self.level != 1
+    }
 }
 
 /// Reusable async Milvus 3.0 REST v2 client.
@@ -170,6 +249,64 @@ impl MilvusRestClient {
         Ok(out)
     }
 
+    /// Query active segment lifecycle states via `POST /v2/vectordb/segments/describe`.
+    ///
+    /// Used by direct storage-root scanning (`s3://<bucket>/<rootPath>`) to exclude
+    /// pre-compaction `Dropped` (`state = 6`) segments that still linger on object
+    /// storage awaiting Milvus GC — without ever creating a Snapshot.
+    pub async fn describe_segments(
+        &self,
+        collection_id: i64,
+        segment_ids: &[i64],
+    ) -> Result<HashMap<i64, SegmentMetaInfo>> {
+        let mut out = HashMap::new();
+        if segment_ids.is_empty() {
+            return Ok(out);
+        }
+        for chunk in segment_ids.chunks(500) {
+            let data = self
+                .post_raw(
+                    "/v2/vectordb/segments/describe",
+                    &json!({
+                        "dbName": self.cfg.db_name,
+                        "collectionID": collection_id,
+                        "segmentIDs": chunk,
+                    }),
+                )
+                .await?;
+            if let Some(arr) = data.get("segmentInfos").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let seg_id = item.get("segmentID").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if seg_id == 0 {
+                        continue;
+                    }
+                    out.insert(
+                        seg_id,
+                        SegmentMetaInfo {
+                            segment_id: seg_id,
+                            collection_id: item
+                                .get("collectionID")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(collection_id),
+                            partition_id: item
+                                .get("partitionID")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0),
+                            num_rows: item.get("numRows").and_then(|v| v.as_i64()).unwrap_or(0),
+                            state: item.get("state").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                            level: item.get("level").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                            is_sorted: item
+                                .get("isSorted")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        },
+                    );
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Describe a live Milvus 3.0 collection and synthesize its Arrow 58 schema.
     pub async fn describe_collection(&self, collection: &str) -> Result<CollectionDescription> {
         let data = self
@@ -182,6 +319,11 @@ impl MilvusRestClient {
             )
             .await?;
 
+        let collection_id = data
+            .get("collectionID")
+            .or_else(|| data.get("collectionId"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(0);
         let enable_dynamic_field = data
             .get("enableDynamicField")
             .and_then(|v| v.as_bool())
@@ -207,6 +349,10 @@ impl MilvusRestClient {
         let mut primary_key = None;
 
         for f in raw_fields {
+            let field_id = f
+                .get("id")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .unwrap_or(0);
             let name = f
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -226,6 +372,7 @@ impl MilvusRestClient {
             let params = parse_kv_params(f.get("params"));
             let dim = params.get("dim").and_then(|s| s.parse::<i32>().ok());
             let max_length = params.get("max_length").and_then(|s| s.parse::<i32>().ok());
+            let analyzer_params = params.get("analyzer_params").cloned();
 
             if is_primary {
                 primary_key = Some(name.clone());
@@ -233,6 +380,7 @@ impl MilvusRestClient {
             let arrow_dt = milvus_type_name_to_arrow(&milvus_type, dim);
             arrow_fields.push(Field::new(&name, arrow_dt, nullable));
             fields.push(DescribedField {
+                field_id,
                 name,
                 milvus_type,
                 is_primary,
@@ -240,12 +388,14 @@ impl MilvusRestClient {
                 nullable,
                 dim,
                 max_length,
+                analyzer_params,
             });
         }
 
         Ok(CollectionDescription {
             db_name: self.cfg.db_name.clone(),
             collection_name: collection.to_string(),
+            collection_id,
             primary_key,
             auto_id,
             enable_dynamic_field,

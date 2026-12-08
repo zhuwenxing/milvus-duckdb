@@ -105,14 +105,20 @@ flowchart LR
 
 ---
 
-## 4. Consistency, Tombstones & GC Safety Contracts
+## 4. Consistency, Direct Storage Discovery, Tombstones & GC Safety Contracts
 
-1. **No Bucket Listing**: Production object-storage buckets contain uncommitted files, compacted obsolete segments, and uncollected GC orphans. `milvus-duckdb` **never** lists buckets; it only reads committed paths referenced by a pinned Snapshot OCF or explicit StorageV3 manifest version.
+1. **Three Storage Access Modes (Explicit Consistency Boundaries)**:
+   - **Direct `bucket` + `rootPath` Storage Read (`StorageRootResolver` — Zero Snapshot)**:
+     - Discovers committed `{rootPath}/insert_log/<col_id>/<part_id>/<seg_id>/_metadata/manifest-<ver>.avro` (selecting the highest committed `<ver>` per segment) and `{rootPath}/delta_log/<col_id>/...` directly on object storage.
+     - **With `milvus_endpoint` (Recommended)**: Performs read-only `DescribeCollection` + `POST /v2/vectordb/segments/describe` (never creates a Snapshot) to resolve logical column names / `analyzer_params` and strictly filter to active `Flushed`/`Flushing`/`Sealed` data segments — automatically excluding pre-compaction `Dropped` (`state = 6`) segments and orphaned dropped collections awaiting Milvus GC.
+     - **Pure Offline S3-Only (No `milvus_endpoint`)**: Scans all manifests physically present under `insert_log/` and falls back to existing `snapshots/<col_id>/metadata/*.json` schema hints or physical manifest columns (`"0"`, `"1"`, `"100"`, ...). Note: if compaction ran recently and Milvus GC has not yet purged old `Dropped` segments, duplicate pre-compaction rows may appear until GC completes.
+   - **Snapshot OCF Read (`SnapshotOcfResolver`) & RAII Live Lease (`LiveMilvusResolver`)**:
+     - Zero bucket listing; reads only committed paths referenced by a Snapshot v6+ Avro OCF.
+     - Both `milvus_live_scan(...)` (DuckDB) and `CREATE EXTERNAL TABLE ... LOCATION 'milvus://...' OPTIONS ('read_mode' 'snapshot')` (`milvus-sql`) execute `create -> pin -> describe` via Milvus 3.0 REST v2 before reading any S3 object. While alive, Milvus DataCoord will not GC pinned segment files; `Drop` automatically runs `unpin -> drop`.
+   - **Real-Time Growing+Sealed Mode (`MilvusLiveTableProvider` / `milvus_live_query`)**:
+     - Executes queries, vector ANN search, and DML (`INSERT`/`UPSERT`/`DELETE`) directly against Milvus 3.0 REST v2 so un-flushed Growing segments are visible immediately with `Strong` consistency.
 2. **Strict Tombstone Visibility**: A row `(pk, insert_ts)` is suppressed if and only if a matching tombstone `(pk, delete_ts)` exists with **`delete_ts > insert_ts`** (equality retains the row, matching Milvus segcore).
-3. **RAII Live Milvus GC Lease**:
-   - Both `milvus_live_scan(...)` (DuckDB) and `CREATE EXTERNAL TABLE ... LOCATION 'milvus://host:19530/db/col'` (`milvus-sql`) execute `create -> pin -> describe` via Milvus 3.0 REST v2 before reading any S3 object.
-   - While the scan/table is alive, Milvus DataCoord will not GC or compact away pinned segment files. On `Drop` (normal completion, query cancel, or `DROP TABLE`), `SnapshotLease` automatically issues `unpin -> drop`.
-4. **Conservative Filter Pushdown (`L1 Inexact`)**:
+3. **Conservative Filter Pushdown (`L1 Inexact`)**:
    - Both DuckDB `TableFilterPushdownCallbacks` and DataFusion `TableProvider::supports_filters_pushdown` classify pushed filters as `Inexact` so the SQL engine always retains residual predicate verification for NULL 3-valued logic, `NaN/-0.0`, and collation edge cases.
 
 ---

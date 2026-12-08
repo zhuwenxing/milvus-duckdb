@@ -428,6 +428,31 @@ impl StorageV3Manifest {
         out
     }
 
+    /// Estimate the total row count in this segment from column-group file index ranges
+    /// (falling back to index metadata `num_rows` if index ranges are absent).
+    pub fn estimated_rows(&self) -> u64 {
+        if let Some(group) = self.column_groups.first() {
+            let mut sum: u64 = 0;
+            let mut saw_range = false;
+            for f in &group.files {
+                if let (Some(start), Some(end)) = (f.start_index, f.end_index)
+                    && end >= start
+                {
+                    sum += (end - start) as u64;
+                    saw_range = true;
+                }
+            }
+            if saw_range {
+                return sum;
+            }
+        }
+        self.indexes
+            .iter()
+            .map(|i| i.num_rows.max(0) as u64)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Merge external index metadata discovered from a Milvus 3.0 Snapshot v6+
     /// segment OCF (`index_files`) when not already published into `_metadata/manifest-*.avro`.
     pub fn merge_external_indexes(&mut self, extra: &[ManifestIndexInfo]) {

@@ -8,7 +8,36 @@
 
 ## Part I — Native FDAP SQL (`milvus-sql` / Flight SQL)
 
-### 1. Catalog Mounting (`ATTACH` / `DETACH`) & Online Read-Write DDL/DML (No Snapshot!)
+### 1. Direct Storage Root Mounting (`ATTACH STORAGE`) — Zero Snapshot Required
+
+Mount an entire Milvus 3.0 storage root (`s3://<bucket>/<rootPath>`, `minio://...`, `gs://...`, or local directory) directly as a DataFusion schema — discovering StorageV3 segments (`{rootPath}/insert_log/<col_id>/<part_id>/<seg_id>/_metadata/manifest-<ver>.avro`) and L0 deltalogs (`{rootPath}/delta_log/<col_id>/...`) with **zero Snapshot creation**:
+
+```sql
+ATTACH STORAGE 's3://my-bucket/files' AS lake (
+    MILVUS_ENDPOINT = 'http://milvus-host:19530', -- optional: logical names/schema + active-segment filtering (excludes Dropped pre-compaction segments)
+    TOKEN           = 'root:Milvus',
+    DB_NAME         = 'default',
+    S3_ENDPOINT     = 'http://minio:9000',
+    S3_REGION       = 'us-east-1',
+    S3_ACCESS_KEY   = 'minioadmin',
+    S3_SECRET_KEY   = 'minioadmin',
+    S3_ALLOW_HTTP   = true,
+    INCLUDE_DROPPED = false                       -- default false when MILVUS_ENDPOINT is set
+);
+
+-- Query any discovered collection with full analytical SQL, Vector ANN, BM25, or Hybrid RRF
+SELECT COUNT(*) FROM lake.articles;
+SELECT id, vector_distance(embedding, [0.1, 0.2, 0.3, 0.4]) AS dist
+FROM lake.articles WHERE category = 'infra' ORDER BY dist ASC LIMIT 10;
+
+DETACH lake;
+```
+
+> `ATTACH 's3://<bucket>/<rootPath>' AS lake (...)` (without the `STORAGE` keyword) automatically routes to `ATTACH STORAGE` whenever the URI is a storage location rather than `milvus://`.
+>
+> **Compaction & GC note**: When `MILVUS_ENDPOINT` is supplied, `StorageRootResolver` calls read-only `POST /v2/vectordb/segments/describe` (never creates a Snapshot) to keep only active `Flushed`/`Flushing`/`Sealed` data segments and exclude pre-compaction `Dropped` (`state = 6`) segments waiting for Milvus GC. In pure-offline S3-only mode (no `MILVUS_ENDPOINT`), all segments still present under `insert_log/` are scanned directly.
+
+### 1.1 Live Catalog Mounting (`ATTACH` / `DETACH`) & Online Read-Write DDL/DML (No Snapshot!)
 
 Mount an entire live Milvus 3.0 database in one SQL statement — automatically discovering all collections and enabling **real-time Growing + Sealed reads and writes with zero Snapshot creation**:
 
@@ -56,21 +85,25 @@ DETACH prod;
 
 Supported SQL column types in `CREATE TABLE`: `BIGINT`/`INT64`, `INT`/`INTEGER`, `SMALLINT`, `TINYINT`, `FLOAT`, `DOUBLE`, `BOOLEAN`, `VARCHAR[(max_len)]`, `TEXT` (enables Milvus BM25 `enable_analyzer` + `enable_match`), `JSON`, `FLOAT[dim]`, `TINYINT[dim]`, `BINARY[dim]`.
 
-### 1.1 External Table Mounting (`CREATE EXTERNAL TABLE ... STORED AS MILVUS`)
+### 1.2 External Table Mounting (`CREATE EXTERNAL TABLE ... STORED AS MILVUS`)
 
-Mounts a Milvus 3.0 Snapshot OCF (`*.json`), a single StorageV3 segment directory, or a live Milvus 3.0 collection (`milvus://...` with `'read_mode' 'live'` or `'snapshot'`) as a standard SQL table.
+Mounts a Milvus 3.0 storage root (`s3://<bucket>/<rootPath>` + `'collection'`/`'collection_id'`), a collection `insert_log/<col_id>` directory, a Snapshot OCF (`*.json`), a single StorageV3 segment directory, or a live Milvus 3.0 collection (`milvus://...` with `'read_mode' 'live'` or `'snapshot'`) as a standard SQL table.
 
 ```sql
 CREATE [OR REPLACE] EXTERNAL TABLE [IF NOT EXISTS] <table_name>
 STORED AS MILVUS
 LOCATION '<uri>'
 [OPTIONS (
+    'collection'       'articles',          -- for s3://<bucket>/<rootPath> direct storage roots
+    'collection_id'    '470979690970419092',-- alternative numeric collection ID selector
+    'milvus_endpoint'  'http://milvus:19530', -- optional read-only metadata + active-segment filter
+    'db_name'          'default',
     's3_endpoint'      'http://minio:9000',
     's3_region'        'us-east-1',
     's3_access_key'    '...',
     's3_secret_key'    '...',
     's3_allow_http'    'true',
-    'token'            'root:Milvus',       -- for milvus:// live URIs
+    'token'            'root:Milvus',       -- for milvus:// or milvus_endpoint
     'snapshot_name'    'my_existing_snap',  -- optional existing snapshot name
     'ttl_seconds'      '300',               -- GC pin lease TTL for live URIs
     'manifest_ver'     '1',                 -- for direct segment directories
@@ -82,8 +115,9 @@ LOCATION '<uri>'
 ```
 
 Supported `LOCATION` schemes:
+- **Direct Storage Root (Zero Snapshot)**: `s3://bucket/rootPath`, `minio://host:9000/bucket/rootPath`, `s3://bucket/rootPath/insert_log/<collection_id>`, or local root directory
 - **Snapshot OCF**: `s3://bucket/.../metadata/1.json`, `minio://host:9000/bucket/.../1.json`, `s3a://...`, `gs://...`, `file:///path/to/1.json`, `/local/path/1.json`
-- **Live Milvus 3.0 Collection** (acquires RAII GC-pinned snapshot):
+- **Live Milvus 3.0 Collection** (real-time `read_mode = 'live'` or RAII GC-pinned `'snapshot'`):
   - `milvus://host:19530/collection_name` (uses `default` database)
   - `milvus://host:19530/db_name/collection_name`
   - `milvus+https://host:19530/db_name/collection_name`
@@ -237,6 +271,10 @@ All remote-capable table functions accept optional S3 overrides (when omitted, s
 
 ### 2. StorageV3 Scan & Inspection Table Functions
 
+- **`milvus_storage_collections(root_uri, milvus_endpoint := '', db_name := 'default', token := '', s3_* := ...)`**
+  - Discovers all StorageV3 collections directly under `s3://<bucket>/<rootPath>` (or local root) without creating a Snapshot. Returns `(collection_id, collection_name, segment_count, delta_log_count, max_manifest_version, has_schema, schema_source)`.
+- **`milvus_storage_scan(root_uri, collection := '', collection_id := 0, milvus_endpoint := '', db_name := 'default', token := '', apply_deletes := true, include_system := false, pk_column := '', ts_column := '', s3_* := ...)`**
+  - Parallel (`claim_batch`) multi-segment StorageV3 scan directly from `s3://<bucket>/<rootPath>` (zero Snapshot created!), with DuckDB 2.0 filter/projection pushdown, Vortex ZoneMap + Tantivy `INVERTED` pruning, TEXT LOB decoding, L0 + `_delta` tombstones, and automatic pre-compaction `Dropped` segment exclusion when `milvus_endpoint` is set.
 - **`milvus_scan(snapshot_path, apply_deletes := true, include_system := false, pk_column := '', ts_column := '', s3_* := ...)`**
   - Parallel (`claim_batch`) multi-segment Snapshot v6+ OCF scan with DuckDB 2.0 filter/projection pushdown, Vortex ZoneMap + Tantivy `INVERTED` pruning, TEXT LOB decoding, and L0 + `_delta` tombstones.
 - **`milvus_segment_scan(segment_path, manifest_ver := 1, apply_deletes := true, pk_column := '', ts_column := '', s3_* := ...)`**

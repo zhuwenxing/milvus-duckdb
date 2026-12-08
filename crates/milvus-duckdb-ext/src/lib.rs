@@ -21,6 +21,7 @@ pub fn register(extension: &Extension) -> Result<()> {
     functions::text_search::register(extension)?;
     functions::analyzer::register(extension)?;
     functions::live_crud::register(extension)?;
+    functions::storage_root::register(extension)?;
     Ok(())
 }
 

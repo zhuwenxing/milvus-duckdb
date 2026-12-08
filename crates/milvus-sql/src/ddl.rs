@@ -43,6 +43,11 @@ pub enum MilvusDdl {
         alias: String,
         options: HashMap<String, String>,
     },
+    AttachStorage {
+        uri: String,
+        alias: String,
+        options: HashMap<String, String>,
+    },
     DetachMilvus {
         alias: String,
     },
@@ -199,9 +204,26 @@ pub fn try_parse_milvus_ddl(sql: &str) -> DfResult<Option<MilvusDdl>> {
         return Ok(Some(MilvusDdl::AnalyzeText { text, analyzer }));
     }
 
-    // 6. ATTACH 'milvus://host:19530[/db]' AS <alias> [(OPTIONS...)]
+    // 6. ATTACH [STORAGE] '<uri>' AS <alias> [(OPTIONS...)]
+    if upper.starts_with("ATTACH STORAGE ") {
+        let parsed = parse_attach_milvus(&trimmed["ATTACH STORAGE ".len()..])?;
+        if let MilvusDdl::AttachMilvus { uri, alias, options } = parsed {
+            return Ok(Some(MilvusDdl::AttachStorage { uri, alias, options }));
+        }
+    }
     if upper.starts_with("ATTACH ") {
-        return Ok(Some(parse_attach_milvus(&trimmed["ATTACH ".len()..])?));
+        let parsed = parse_attach_milvus(&trimmed["ATTACH ".len()..])?;
+        if let MilvusDdl::AttachMilvus { uri, alias, options } = parsed {
+            let is_storage = uri.starts_with("s3://")
+                || uri.starts_with("s3a://")
+                || uri.starts_with("minio://")
+                || uri.starts_with("file://")
+                || uri.starts_with('/');
+            if is_storage {
+                return Ok(Some(MilvusDdl::AttachStorage { uri, alias, options }));
+            }
+            return Ok(Some(MilvusDdl::AttachMilvus { uri, alias, options }));
+        }
     }
 
     // 7. DETACH <alias>

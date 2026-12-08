@@ -7,6 +7,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Direct Milvus 3.0 `bucket` + `rootPath` Storage Reading (Zero Snapshot Required)**:
+  - `StorageRootResolver` (`crates/milvus-reader-core/src/storage_root.rs`) discovering StorageV3 collections, highest-version `_metadata/manifest-<ver>.avro` segments, and L0 deltalogs directly under `s3://<bucket>/<rootPath>` or `.../insert_log/<collection_id>`.
+  - Read-only Milvus REST v2 `POST /v2/vectordb/segments/describe` (`MilvusRestClient::describe_segments`) integration that automatically excludes pre-compaction `Dropped` (`state = 6`) segments awaiting Milvus GC without creating any Snapshot.
+  - Native FDAP SQL (`milvus-sql`): `ATTACH STORAGE 's3://<bucket>/<rootPath>' AS <alias> (...)` (and auto-routed `ATTACH 's3://...'`) plus `CREATE EXTERNAL TABLE ... LOCATION 's3://<bucket>/<rootPath>' OPTIONS ('collection' '...' | 'collection_id' '...')`.
+  - DuckDB `v2.0.1` table functions: `milvus_storage_collections(root_uri, ...)` and `milvus_storage_scan(root_uri, ...)`, plus direct `insert_log/<col_id>` / storage-root support in vector/text/hybrid search functions.
 - **Full Read-Write & Non-Snapshot Real-Time Dual-Mode SQL**:
   - Engine-neutral `MilvusRestClient` (`crates/milvus-reader-core/src/rest_client.rs`) for Milvus 3.0 REST v2 Catalog (`list`/`describe`/`create`/`drop`/`flush`/`load`), real-time Growing+Sealed `query`/`search` (zero snapshot), `insert`/`upsert`/`delete`, and BulkImport (`jobs/import/create`).
   - Native FDAP SQL (`milvus-sql`): `ATTACH 'milvus://...' AS <alias>`, `DETACH`, `CREATE TABLE ... (FLOAT[dim], TEXT, PRIMARY KEY)`, `INSERT INTO ... VALUES|SELECT`, `UPSERT INTO`, `DELETE FROM ... WHERE`, `FLUSH TABLE`, `LOAD TABLE`, `READ_MODE = 'live'` on `CREATE EXTERNAL TABLE`, and real-time live vector ANN pushdown.

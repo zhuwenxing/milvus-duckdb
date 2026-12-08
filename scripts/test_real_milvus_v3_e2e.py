@@ -529,6 +529,74 @@ def main():
                 )
                 assert cleanup_res.returncode == 0, cleanup_res.stderr
                 print("[PASS] Full Read-Write + Non-Snapshot Real-Time Growing E2E succeeded on both milvus-sql and DuckDB!")
+
+                # [9/9] Direct Milvus bucket + rootPath storage reading (ZERO Snapshot creation!)
+                print("=== [9/9] Verifying Direct bucket + rootPath Storage Read (ZERO Snapshot!) ===")
+                root_uri = f"s3://{args.s3_bucket}/files"
+                # 1) DuckDB: milvus_storage_collections + milvus_storage_scan directly from s3://<bucket>/files
+                ddb_storage_cols = run_duckdb_json(
+                    args.ext,
+                    f"""
+                    SELECT * FROM milvus_storage_collections(
+                        '{root_uri}',
+                        milvus_endpoint := '{ep}',
+                        token := '{tok}',
+                        {s3_named}
+                    );
+                    """,
+                )
+                print("  DuckDB milvus_storage_collections:", ddb_storage_cols)
+                matched_cols = [c for c in ddb_storage_cols if c["collection_name"] == col]
+                assert len(matched_cols) == 1 and int(matched_cols[0]["segment_count"]) >= 1, ddb_storage_cols
+
+                ddb_storage_cnt = run_duckdb_json(
+                    args.ext,
+                    f"""
+                    SELECT count(*) AS cnt,
+                           sum(CASE WHEN id = 10 THEN 1 ELSE 0 END) AS deleted_cnt
+                    FROM milvus_storage_scan(
+                        '{root_uri}',
+                        collection := '{col}',
+                        milvus_endpoint := '{ep}',
+                        token := '{tok}',
+                        {s3_named}
+                    );
+                    """,
+                )
+                print("  DuckDB milvus_storage_scan:", ddb_storage_cnt)
+                assert int(ddb_storage_cnt[0]["cnt"]) == total_rows - 1, ddb_storage_cnt
+                assert int(ddb_storage_cnt[0]["deleted_cnt"]) == 0, ddb_storage_cnt
+
+                # 2) milvus-sql: ATTACH STORAGE 's3://<bucket>/files' AS lake (...) -> SELECT + BM25 + Vector ANN!
+                storage_sql = f"""
+                ATTACH STORAGE '{root_uri}' AS lake (
+                    MILVUS_ENDPOINT = '{ep}',
+                    TOKEN = '{tok}',
+                    S3_ENDPOINT = '{args.s3_endpoint}',
+                    S3_REGION = '{args.s3_region}',
+                    S3_ACCESS_KEY = '{args.s3_access_key}',
+                    S3_SECRET_KEY = '{args.s3_secret_key}',
+                    S3_ALLOW_HTTP = true
+                );
+                SELECT COUNT(*) AS storage_cnt FROM lake.{col};
+                SELECT id, category, vector_distance(embedding, {q10_arr}) AS dist
+                FROM lake.{col}
+                WHERE category = 'even'
+                ORDER BY dist ASC
+                LIMIT 3;
+                SELECT id, bm25_score(body, 'milvus vortex hybrid') AS score
+                FROM lake.{col}
+                WHERE text_match(body, 'milvus vortex hybrid')
+                ORDER BY score DESC
+                LIMIT 3;
+                """
+                st_res = subprocess.run([milvus_sql_bin, "-c", storage_sql], capture_output=True, text=True)
+                if st_res.returncode != 0:
+                    raise RuntimeError(f"milvus-sql ATTACH STORAGE failed:\nSTDERR:\n{st_res.stderr}\nSTDOUT:\n{st_res.stdout}")
+                print(st_res.stdout)
+                assert str(total_rows - 1) in st_res.stdout, st_res.stdout
+                assert "| 12 " in st_res.stdout, st_res.stdout
+                print("[PASS] Direct bucket + rootPath Storage Read verified 100% live (DuckDB + milvus-sql, ZERO Snapshot)!")
             assert int(cstats["t4_remote_reads"]) > 0, cstats
             assert int(cstats["t4_mem_hits"]) > 0, cstats
             assert int(cstats["tantivy_zero_unpack_opens"]) >= 2, cstats

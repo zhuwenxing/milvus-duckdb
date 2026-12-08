@@ -7,7 +7,7 @@
 [![DataFusion](https://img.shields.io/badge/Apache%20DataFusion-53.0-informational.svg)](crates/milvus-sql/Cargo.toml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-v2.0.1%20C%20API%20v2-yellow.svg)](crates/milvus-duckdb-ext/Cargo.toml)
 
-**A production-grade Read-Write FDAP/FDAV SQL Engine & DuckDB `v2.0.1` Extension for Milvus 3.0 — supporting both Real-Time Growing+Sealed SQL (`ATTACH` / `CREATE TABLE` / `INSERT` / `UPSERT` / `DELETE` / live ANN, zero snapshot) and Direct Object-Storage Lakehouse Analytics (StorageV3 Vortex v2 + Parquet + Knowhere + Tantivy V7 + `t4` cache).**
+**A production-grade FDAP/FDAV SQL Engine & DuckDB `v2.0.1` Extension for Milvus 3.0 — supporting Direct `bucket` + `rootPath` StorageV3 Reading (zero Snapshot required), GC-Pinned Snapshot Analytics, and Real-Time Growing+Sealed SQL (`ATTACH` / `INSERT` / `UPSERT` / `DELETE`).**
 
 Built natively on **Apache Arrow Flight SQL 58 + Apache DataFusion 53 + Apache Arrow 58 + Vortex v2 + Parquet 58 + `object_store 0.13` + `spiraldb/t4` + Knowhere C ABI v1 + Tantivy V7 + DuckDB 2.0 C API v2**.
 
@@ -59,9 +59,9 @@ flowchart TB
 | Capability | Native FDAP SQL (`milvus-sql`) | DuckDB Extension (`milvus.duckdb_extension`) |
 | :--- | :--- | :--- |
 | **SQL Engine** | Apache DataFusion 53 + custom DDL & AST pushdown | DuckDB `v2.0.1` (C API v2, zero DataFusion overhead) |
-| **Table Mounting** | `ATTACH 'milvus://...' AS prod` (auto-mount DB) & `CREATE EXTERNAL TABLE ... STORED AS MILVUS` | `milvus_live_query(...)` (real-time), `milvus_scan(...)` / `milvus_live_scan(...)` (lakehouse) |
+| **Table Mounting** | `ATTACH STORAGE 's3://<bucket>/<rootPath>' AS lake` (zero snapshot!), `ATTACH 'milvus://...' AS prod`, `CREATE EXTERNAL TABLE ... STORED AS MILVUS` | `milvus_storage_collections(...)` / `milvus_storage_scan(...)` (zero snapshot!), `milvus_scan(...)`, `milvus_live_query(...)` |
 | **Read-Write DML / DDL** | Native SQL `CREATE TABLE`, `INSERT INTO`, `UPSERT INTO`, `DELETE FROM`, `FLUSH TABLE`, `DROP TABLE` | `CALL milvus_insert(...)`, `CALL milvus_upsert(...)`, `CALL milvus_delete(...)`, `CALL milvus_flush(...)` |
-| **Dual Read Modes** | `READ_MODE = 'live'` (real-time Growing+Sealed, no snapshot) & `'snapshot'` (S3 cold-scan + `t4`) | `milvus_live_query` / `milvus_search` (live) & `milvus_scan` / `milvus_*_search` (StorageV3 S3) |
+| **Three Read Modes** | 1) **Direct Storage (`s3://bucket/rootPath`)** (zero snapshot) · 2) **Snapshot OCF** · 3) **Live Growing+Sealed** | Identical: `milvus_storage_scan` · `milvus_scan` / `milvus_live_scan` · `milvus_live_query` / `milvus_search` |
 | **Analyzer DDL** | `CREATE ANALYZER ...`, `SHOW ANALYZERS`, `ANALYZE TEXT ...` | `CALL milvus_create_analyzer(...)`, `milvus_analyzers()`, `milvus_analyze(...)` |
 | **Vector / BM25 / Hybrid** | Native SQL (`ORDER BY vector_distance(...) LIMIT k`, `text_match`, `bm25_score`, `rrf_score`) | Table functions (`milvus_vector_search*`, `milvus_text_search`, `milvus_hybrid_search`) |
 | **Remote Clients** | Built-in **Arrow Flight SQL 58** gRPC server (`milvus-sql serve`) | Embedded inside any DuckDB 2.0.1 host (CLI, Python, Go, Rust, C++) |
@@ -93,7 +93,60 @@ flowchart TB
 
 ### Option A — Native FDAP SQL (`milvus-sql` CLI & Flight SQL Server)
 
-#### 1. Real-Time Read-Write Mode (No Snapshot — Sees Growing + Sealed Immediately)
+#### 1. Direct `bucket` + `rootPath` Storage Reading (Zero Snapshot — Recommended for Lakehouse Reads)
+
+Point directly at your Milvus 3.0 object-storage `bucket` + `rootPath` (`minio.rootPath`, e.g. `s3://my-bucket/files`). `milvus-sql` automatically discovers collections, latest committed `_metadata/manifest-<ver>.avro` segments, L0 delete logs, and (when `MILVUS_ENDPOINT` is supplied) filters out pre-compaction `Dropped` segments awaiting GC via read-only `DescribeSegments` — **without ever creating a Snapshot**:
+
+```sql
+-- Mount the entire Milvus 3.0 storage root directly as schema `lake` (ZERO Snapshot!)
+ATTACH STORAGE 's3://my-bucket/files' AS lake (
+    MILVUS_ENDPOINT = 'http://milvus-host:19530', -- optional: logical schema + exact active-segment filtering
+    TOKEN           = 'root:Milvus',
+    S3_ENDPOINT     = 'http://minio:9000',
+    S3_ACCESS_KEY   = 'minioadmin',
+    S3_SECRET_KEY   = 'minioadmin',
+    S3_ALLOW_HTTP   = true
+);
+
+-- Register a custom Chinese + synonym BM25 analyzer (no raw JSON required)
+CREATE ANALYZER cn_domain (
+    TOKENIZER = 'jieba',
+    MODE = 'exact',
+    HMM = true,
+    DICT = ['_default_', '向量数据库', '混合检索'],
+    FILTERS = ['cnalphanumonly', 'lowercase'],
+    STOP_WORDS = ['的', '了'],
+    SYNONYMS = ['milvus => milvusdb']
+);
+
+-- Analytical SQL, Vector ANN, BM25 Full-Text, and Hybrid RRF directly on S3 StorageV3!
+SELECT category, COUNT(*) AS cnt FROM lake.articles GROUP BY category;
+
+SELECT id, category, vector_distance(embedding, [0.1, 0.2, 0.3, 0.4]) AS dist
+FROM lake.articles
+WHERE category = 'infra'
+ORDER BY dist ASC
+LIMIT 10;
+
+SELECT id, body, bm25_score(body, 'Milvus 向量数据库', 'cn_domain') AS score
+FROM lake.articles
+WHERE text_match(body, 'Milvus 向量数据库', 'cn_domain') AND category = 'infra'
+ORDER BY score DESC
+LIMIT 10;
+
+SELECT id, body,
+       rrf_score(
+           vector_distance(embedding, [0.1, 0.2, 0.3, 0.4]),
+           bm25_score(body, 'Milvus 向量数据库', 'cn_domain'),
+           60.0
+       ) AS score
+FROM lake.articles
+WHERE category = 'infra'
+ORDER BY score DESC
+LIMIT 10;
+```
+
+#### 2. Real-Time Read-Write Mode (Growing + Sealed via Milvus REST v2)
 
 ```sql
 -- Auto-mount an entire Milvus 3.0 database in live mode
@@ -125,58 +178,6 @@ FROM prod.articles ORDER BY dist ASC LIMIT 5;
 DELETE FROM prod.articles WHERE id = 1;
 ```
 
-#### 2. Lakehouse Cold-Scan & Custom BM25 Analyzer Mode (Direct S3 StorageV3)
-
-```sql
--- 1. Register a custom Chinese + synonym analyzer (no raw JSON required)
-CREATE ANALYZER cn_domain (
-    TOKENIZER = 'jieba',
-    MODE = 'exact',
-    HMM = true,
-    DICT = ['_default_', '向量数据库', '混合检索'],
-    FILTERS = ['cnalphanumonly', 'lowercase'],
-    STOP_WORDS = ['的', '了'],
-    SYNONYMS = ['milvus => milvusdb']
-);
-
--- 2. Mount a Milvus 3.0 Snapshot or live collection (`milvus://...`) as a SQL table
-CREATE EXTERNAL TABLE docs
-STORED AS MILVUS
-LOCATION 's3://my-bucket/files/snapshots/100/metadata/1.json'
-OPTIONS (
-    's3_endpoint' 'http://minio:9000',
-    's3_access_key' 'minioadmin',
-    's3_secret_key' 'minioadmin',
-    's3_allow_http' 'true'
-);
-
--- 3. Native Vector ANN Search (pushed down to Knowhere C ABI)
-SELECT id, category, vector_distance(embedding, [0.1, 0.2, 0.3, 0.4]) AS dist
-FROM docs
-WHERE category = 'infra'
-ORDER BY dist ASC
-LIMIT 10;
-
--- 4. Native BM25 Full-Text Search (pushed down to Tantivy V7 + custom analyzer)
-SELECT id, body, bm25_score(body, 'Milvus 向量数据库', 'cn_domain') AS score
-FROM docs
-WHERE text_match(body, 'Milvus 向量数据库', 'cn_domain') AND category = 'infra'
-ORDER BY score DESC
-LIMIT 10;
-
--- 5. Native Hybrid RRF Search (Knowhere ANN + Tantivy BM25 in one SQL statement)
-SELECT id, body,
-       rrf_score(
-           vector_distance(embedding, [0.1, 0.2, 0.3, 0.4]),
-           bm25_score(body, 'Milvus 向量数据库', 'cn_domain'),
-           60.0
-       ) AS score
-FROM docs
-WHERE category = 'infra'
-ORDER BY score DESC
-LIMIT 10;
-```
-
 ```bash
 # Run SQL scripts, interactive REPL, or Arrow Flight SQL 58 gRPC server
 ./dist/milvus-sql -f query.sql
@@ -189,6 +190,32 @@ LIMIT 10;
 ```sql
 LOAD './dist/milvus.duckdb_extension';
 
+-- 1. Discover collections directly under Milvus bucket + rootPath (ZERO Snapshot!)
+SELECT * FROM milvus_storage_collections(
+    's3://my-bucket/files',
+    milvus_endpoint := 'http://milvus-host:19530',
+    token := 'root:Milvus',
+    s3_endpoint := 'http://minio:9000',
+    s3_access_key := 'minioadmin',
+    s3_secret_key := 'minioadmin',
+    s3_allow_http := true
+);
+
+-- 2. Scan StorageV3 directly from bucket + rootPath with filter/projection pushdown
+SELECT category, COUNT(*) AS cnt
+FROM milvus_storage_scan(
+    's3://my-bucket/files',
+    collection := 'articles',
+    milvus_endpoint := 'http://milvus-host:19530',
+    token := 'root:Milvus',
+    s3_endpoint := 'http://minio:9000',
+    s3_access_key := 'minioadmin',
+    s3_secret_key := 'minioadmin',
+    s3_allow_http := true
+)
+GROUP BY category;
+
+-- 3. Custom BM25 Analyzer + Hybrid Search (works on bucket/rootPath, insert_log/<col_id>, or Snapshot JSON)
 CALL milvus_create_analyzer(
     'cn_domain',
     tokenizer := 'jieba',

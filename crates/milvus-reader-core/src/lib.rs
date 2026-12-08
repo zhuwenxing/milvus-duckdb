@@ -21,6 +21,7 @@ pub mod rest_client;
 pub mod schema;
 pub mod search;
 pub mod segment;
+pub mod storage_root;
 #[cfg(all(unix, feature = "t4-cache"))]
 pub mod t4_cache;
 #[cfg(feature = "tantivy")]
@@ -77,7 +78,7 @@ pub use milvus_vortex_layout::{
 };
 pub use rest_client::{
     CollectionDescription, CreateCollectionSpec, CreateFieldSpec, DescribedField,
-    MilvusRestClient, MilvusRestConfig, WriteSummary, filter_expr_to_milvus_expr,
+    MilvusRestClient, MilvusRestConfig, SegmentMetaInfo, WriteSummary, filter_expr_to_milvus_expr,
     json_rows_to_record_batch, record_batch_to_json_rows,
 };
 pub use schema::{
@@ -86,6 +87,10 @@ pub use schema::{
 };
 pub use search::{SearchHit, SearchRequest, execute_remote_search};
 pub use segment::{DEFAULT_BATCH_SIZE, SegmentScanOptions, SegmentScanStats, TwoPhaseSegmentReader};
+pub use storage_root::{
+    DiscoveredCollection, StorageCollectionTarget, StorageRootResolver,
+    is_insert_log_collection_uri, parse_storage_root_uri,
+};
 #[cfg(all(unix, feature = "t4-cache"))]
 pub use t4_cache::{
     T4CacheConfig, T4CacheStats, clear_t4_cache_registry, reset_t4_cache_stats, t4_cache_stats,

@@ -30,9 +30,10 @@ use duckdb_neo::types::{BlobValue, List};
 use duckdb_neo::{DuckDBType, Error, Result};
 use milvus_knowhere::{KnowhereDType, VectorBuffer};
 use milvus_reader_core::{
-    FilterExpr, LocalVectorSearchRequest, SnapshotOcfResolver, StorageClient, StorageOptions,
-    StorageV3Manifest, TwoPhaseSegmentReader, float_query_to_vector_buffer, infer_vector_dtype,
-    local_search_output_schema, search_segments_local,
+    FilterExpr, LocalVectorSearchRequest, SnapshotOcfResolver, StorageClient,
+    StorageCollectionTarget, StorageOptions, StorageRootResolver, StorageV3Manifest,
+    TwoPhaseSegmentReader, float_query_to_vector_buffer, infer_vector_dtype,
+    is_insert_log_collection_uri, local_search_output_schema, search_segments_local,
 };
 
 use crate::arrow_bridge::{arrow_schema_to_duckdb, import_record_batch, set_column_size};
@@ -83,11 +84,83 @@ pub(crate) fn open_target_segments(
                 readers.push(reader);
             }
             Ok::<_, milvus_reader_core::Error>((readers, inferred_pk))
+        } else if is_insert_log_collection_uri(&path) {
+            let (client, snapshot) = StorageRootResolver::resolve_collection(
+                &path,
+                StorageCollectionTarget::Auto,
+                &storage_opts,
+                None,
+            )
+            .await?;
+            let inferred_pk = pk_column.or_else(|| {
+                snapshot
+                    .schema
+                    .as_ref()
+                    .and_then(|s| s.primary_key().map(|f| f.name.clone()))
+            });
+            let mut readers = Vec::with_capacity(snapshot.segments.len());
+            for split in &snapshot.segments {
+                let mut extra_deltas = split.segment_deltalogs.clone();
+                extra_deltas.extend(snapshot.collection_l0_deltalogs.iter().cloned());
+                let manifest = StorageV3Manifest::load(
+                    &client,
+                    &split.manifest_base_path,
+                    split.manifest_version,
+                )
+                .await?;
+                let reader = TwoPhaseSegmentReader::open_with_schema(
+                    &client,
+                    manifest,
+                    &extra_deltas,
+                    snapshot.schema.as_ref(),
+                    false,
+                )
+                .await?;
+                readers.push(reader);
+            }
+            Ok((readers, inferred_pk))
         } else {
             let client = StorageClient::open(&path, &storage_opts)?;
-            let manifest = StorageV3Manifest::load(&client, "", manifest_ver).await?;
-            let reader = TwoPhaseSegmentReader::open(&client, manifest, &[]).await?;
-            Ok((vec![reader], pk_column))
+            if let Ok(manifest) = StorageV3Manifest::load(&client, "", manifest_ver).await {
+                let reader = TwoPhaseSegmentReader::open(&client, manifest, &[]).await?;
+                Ok((vec![reader], pk_column))
+            } else {
+                // Fall back to Milvus storage root (`s3://bucket/rootPath`) auto-discovery
+                let (root_client, snapshot) = StorageRootResolver::resolve_collection(
+                    &path,
+                    StorageCollectionTarget::Auto,
+                    &storage_opts,
+                    None,
+                )
+                .await?;
+                let inferred_pk = pk_column.or_else(|| {
+                    snapshot
+                        .schema
+                        .as_ref()
+                        .and_then(|s| s.primary_key().map(|f| f.name.clone()))
+                });
+                let mut readers = Vec::with_capacity(snapshot.segments.len());
+                for split in &snapshot.segments {
+                    let mut extra_deltas = split.segment_deltalogs.clone();
+                    extra_deltas.extend(snapshot.collection_l0_deltalogs.iter().cloned());
+                    let manifest = StorageV3Manifest::load(
+                        &root_client,
+                        &split.manifest_base_path,
+                        split.manifest_version,
+                    )
+                    .await?;
+                    let reader = TwoPhaseSegmentReader::open_with_schema(
+                        &root_client,
+                        manifest,
+                        &extra_deltas,
+                        snapshot.schema.as_ref(),
+                        false,
+                    )
+                    .await?;
+                    readers.push(reader);
+                }
+                Ok((readers, inferred_pk))
+            }
         }
     })
 }
