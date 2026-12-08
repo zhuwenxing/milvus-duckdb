@@ -7,7 +7,7 @@
 [![DataFusion](https://img.shields.io/badge/Apache%20DataFusion-53.0-informational.svg)](crates/milvus-sql/Cargo.toml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-v2.0.1%20C%20API%20v2-yellow.svg)](crates/milvus-duckdb-ext/Cargo.toml)
 
-**A production-grade FDAP/FDAV SQL Engine & DuckDB `v2.0.1` Extension for querying Milvus 3.0 StorageV3 directly on object storage — with zero QueryNode involvement.**
+**A production-grade Read-Write FDAP/FDAV SQL Engine & DuckDB `v2.0.1` Extension for Milvus 3.0 — supporting both Real-Time Growing+Sealed SQL (`ATTACH` / `CREATE TABLE` / `INSERT` / `UPSERT` / `DELETE` / live ANN, zero snapshot) and Direct Object-Storage Lakehouse Analytics (StorageV3 Vortex v2 + Parquet + Knowhere + Tantivy V7 + `t4` cache).**
 
 Built natively on **Apache Arrow Flight SQL 58 + Apache DataFusion 53 + Apache Arrow 58 + Vortex v2 + Parquet 58 + `object_store 0.13` + `spiraldb/t4` + Knowhere C ABI v1 + Tantivy V7 + DuckDB 2.0 C API v2**.
 
@@ -59,7 +59,9 @@ flowchart TB
 | Capability | Native FDAP SQL (`milvus-sql`) | DuckDB Extension (`milvus.duckdb_extension`) |
 | :--- | :--- | :--- |
 | **SQL Engine** | Apache DataFusion 53 + custom DDL & AST pushdown | DuckDB `v2.0.1` (C API v2, zero DataFusion overhead) |
-| **Table Mounting** | `CREATE EXTERNAL TABLE docs STORED AS MILVUS LOCATION '...'` | `milvus_scan(...)` / `milvus_live_scan(...)` / `milvus_segment_scan(...)` |
+| **Table Mounting** | `ATTACH 'milvus://...' AS prod` (auto-mount DB) & `CREATE EXTERNAL TABLE ... STORED AS MILVUS` | `milvus_live_query(...)` (real-time), `milvus_scan(...)` / `milvus_live_scan(...)` (lakehouse) |
+| **Read-Write DML / DDL** | Native SQL `CREATE TABLE`, `INSERT INTO`, `UPSERT INTO`, `DELETE FROM`, `FLUSH TABLE`, `DROP TABLE` | `CALL milvus_insert(...)`, `CALL milvus_upsert(...)`, `CALL milvus_delete(...)`, `CALL milvus_flush(...)` |
+| **Dual Read Modes** | `READ_MODE = 'live'` (real-time Growing+Sealed, no snapshot) & `'snapshot'` (S3 cold-scan + `t4`) | `milvus_live_query` / `milvus_search` (live) & `milvus_scan` / `milvus_*_search` (StorageV3 S3) |
 | **Analyzer DDL** | `CREATE ANALYZER ...`, `SHOW ANALYZERS`, `ANALYZE TEXT ...` | `CALL milvus_create_analyzer(...)`, `milvus_analyzers()`, `milvus_analyze(...)` |
 | **Vector / BM25 / Hybrid** | Native SQL (`ORDER BY vector_distance(...) LIMIT k`, `text_match`, `bm25_score`, `rrf_score`) | Table functions (`milvus_vector_search*`, `milvus_text_search`, `milvus_hybrid_search`) |
 | **Remote Clients** | Built-in **Arrow Flight SQL 58** gRPC server (`milvus-sql serve`) | Embedded inside any DuckDB 2.0.1 host (CLI, Python, Go, Rust, C++) |
@@ -90,6 +92,40 @@ flowchart TB
 ## 60-Second Quick Start
 
 ### Option A — Native FDAP SQL (`milvus-sql` CLI & Flight SQL Server)
+
+#### 1. Real-Time Read-Write Mode (No Snapshot — Sees Growing + Sealed Immediately)
+
+```sql
+-- Auto-mount an entire Milvus 3.0 database in live mode
+ATTACH 'milvus://milvus-host:19530/default' AS prod (TOKEN = 'root:Milvus');
+
+-- Create a Milvus 3.0 collection + AUTOINDEX with pure SQL DDL
+CREATE TABLE prod.articles (
+    id BIGINT PRIMARY KEY,
+    category VARCHAR,
+    score BIGINT,
+    body TEXT,
+    embedding FLOAT[4]
+);
+
+-- Insert & Upsert via Milvus StreamingNode/WAL (accepts VALUES or any SELECT/Parquet query!)
+INSERT INTO prod.articles (id, category, score, body, embedding)
+VALUES
+    (1, 'infra', 100, 'milvus real-time sql', [1.0, 0.0, 0.0, 0.0]),
+    (2, 'ai',    200, 'vector database',      [0.0, 1.0, 0.0, 0.0]);
+
+UPSERT INTO prod.articles (id, category, score, body, embedding)
+VALUES (1, 'infra', 999, 'updated real-time row', [1.0, 0.0, 0.0, 0.0]);
+
+-- Real-time SQL query & vector ANN search immediately see Growing rows (no flush, no snapshot!)
+SELECT id, category, score, body FROM prod.articles WHERE category = 'infra';
+SELECT id, category, vector_distance(embedding, [0.0, 1.0, 0.0, 0.0]) AS dist
+FROM prod.articles ORDER BY dist ASC LIMIT 5;
+
+DELETE FROM prod.articles WHERE id = 1;
+```
+
+#### 2. Lakehouse Cold-Scan & Custom BM25 Analyzer Mode (Direct S3 StorageV3)
 
 ```sql
 -- 1. Register a custom Chinese + synonym analyzer (no raw JSON required)

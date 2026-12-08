@@ -17,6 +17,7 @@ pub mod lob;
 #[cfg(feature = "knowhere")]
 pub mod local_search;
 pub mod manifest;
+pub mod rest_client;
 pub mod schema;
 pub mod search;
 pub mod segment;
@@ -73,6 +74,11 @@ pub use text_search::{
 };
 pub use milvus_vortex_layout::{
     TOKIO_RT, reset_row_group_zone_map_pruning_stats, row_group_zone_map_pruning_stats,
+};
+pub use rest_client::{
+    CollectionDescription, CreateCollectionSpec, CreateFieldSpec, DescribedField,
+    MilvusRestClient, MilvusRestConfig, WriteSummary, filter_expr_to_milvus_expr,
+    json_rows_to_record_batch, record_batch_to_json_rows,
 };
 pub use schema::{
     MilvusDataType, MilvusDefaultValue, MilvusField, MilvusSchema, ROW_ID_FIELD_ID,

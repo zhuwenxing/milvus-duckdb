@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Full Read-Write & Non-Snapshot Real-Time Dual-Mode SQL**:
+  - Engine-neutral `MilvusRestClient` (`crates/milvus-reader-core/src/rest_client.rs`) for Milvus 3.0 REST v2 Catalog (`list`/`describe`/`create`/`drop`/`flush`/`load`), real-time Growing+Sealed `query`/`search` (zero snapshot), `insert`/`upsert`/`delete`, and BulkImport (`jobs/import/create`).
+  - Native FDAP SQL (`milvus-sql`): `ATTACH 'milvus://...' AS <alias>`, `DETACH`, `CREATE TABLE ... (FLOAT[dim], TEXT, PRIMARY KEY)`, `INSERT INTO ... VALUES|SELECT`, `UPSERT INTO`, `DELETE FROM ... WHERE`, `FLUSH TABLE`, `LOAD TABLE`, `READ_MODE = 'live'` on `CREATE EXTERNAL TABLE`, and real-time live vector ANN pushdown.
+  - DuckDB `v2.0.1` real-time CRUD functions: `milvus_live_query`, `CALL milvus_insert`, `CALL milvus_upsert`, `CALL milvus_delete`, `CALL milvus_flush`.
 - Production documentation suite ([`docs/architecture.md`](docs/architecture.md), [`docs/sql-reference.md`](docs/sql-reference.md), [`docs/analyzers.md`](docs/analyzers.md), [`docs/caching-and-tuning.md`](docs/caching-and-tuning.md), [`docs/deployment.md`](docs/deployment.md), [`docs/release-process.md`](docs/release-process.md)).
 - GitHub Actions CI/CD workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`), Dependabot configuration, issue/PR templates, and `scripts/release.sh`.
 - Minimal non-root `runtime` Docker stage (`milvus-sql` Arrow Flight SQL 58 server + `milvus.duckdb_extension` + bundled Knowhere libraries).

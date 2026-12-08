@@ -463,6 +463,72 @@ def main():
                 assert str(total_rows - 1) in res.stdout, res.stdout
                 assert "| 12 " in res.stdout, res.stdout
                 print("[PASS] Native FDAP SQL (`milvus-sql`) verified 100% live against real Milvus 3.0!")
+
+                # [8/8] Full Read-Write + Non-Snapshot Real-Time Growing Visibility E2E!
+                print("=== [8/8] Verifying Native SQL Read-Write (ATTACH/CREATE/INSERT/UPSERT/LIVE ANN/DELETE — ZERO Snapshot!) ===")
+                attach_uri = ep.replace("http://", "milvus://").replace("https://", "milvus+https://") + "/default"
+                rw_sql = f"""
+                ATTACH '{attach_uri}' AS prod (TOKEN = '{tok}');
+                DROP TABLE IF EXISTS prod.sql_rw_e2e;
+                CREATE TABLE prod.sql_rw_e2e (
+                    id BIGINT PRIMARY KEY,
+                    category VARCHAR,
+                    score BIGINT,
+                    body TEXT,
+                    embedding FLOAT[4]
+                );
+                INSERT INTO prod.sql_rw_e2e (id, category, score, body, embedding)
+                VALUES
+                    (1, 'infra', 100, 'growing row one', [1.0, 0.0, 0.0, 0.0]),
+                    (2, 'ai',    200, 'growing row two', [0.0, 1.0, 0.0, 0.0]);
+                SELECT id, category, score, body FROM prod.sql_rw_e2e WHERE category = 'infra' ORDER BY id;
+                UPSERT INTO prod.sql_rw_e2e (id, category, score, body, embedding)
+                VALUES (1, 'infra', 999, 'upserted row one', [1.0, 0.0, 0.0, 0.0]);
+                SELECT id, score, body FROM prod.sql_rw_e2e WHERE id = 1;
+                SELECT id, category, vector_distance(embedding, [0.0, 1.0, 0.0, 0.0]) AS dist
+                FROM prod.sql_rw_e2e
+                ORDER BY dist ASC
+                LIMIT 1;
+                DELETE FROM prod.sql_rw_e2e WHERE id = 1;
+                SELECT COUNT(*) AS remaining FROM prod.sql_rw_e2e;
+                """
+                rw_res = subprocess.run([milvus_sql_bin, "-c", rw_sql], capture_output=True, text=True)
+                if rw_res.returncode != 0:
+                    raise RuntimeError(f"milvus-sql live read-write failed:\nSTDERR:\n{rw_res.stderr}\nSTDOUT:\n{rw_res.stdout}")
+                print(rw_res.stdout)
+                assert "growing row one" in rw_res.stdout, rw_res.stdout
+                assert "upserted row one" in rw_res.stdout and "999" in rw_res.stdout, rw_res.stdout
+                assert "| 2  | ai " in rw_res.stdout or "| 2 | ai " in rw_res.stdout, rw_res.stdout
+
+                # Also verify DuckDB real-time non-snapshot CRUD (milvus_insert / milvus_live_query / milvus_delete)
+                ddb_rw_sql = f"""
+                CALL milvus_insert('{ep}', 'sql_rw_e2e', '[{{"id": 3, "category": "duckdb", "score": 300, "body": "written from duckdb", "embedding": [0.0, 0.0, 1.0, 0.0]}}]', token := '{tok}');
+                SELECT id, category, score, body FROM milvus_live_query('{ep}', 'sql_rw_e2e', filter := 'id == 3', token := '{tok}');
+                """
+                ddb_rw_cmd = ["duckdb", "-unsigned", "-json", "-c", f"LOAD '{args.ext}'; {ddb_rw_sql}"]
+                ddb_rw_proc = subprocess.run(ddb_rw_cmd, capture_output=True, text=True)
+                if ddb_rw_proc.returncode != 0:
+                    raise RuntimeError(f"DuckDB live CRUD failed:\nSTDERR:\n{ddb_rw_proc.stderr}\nSTDOUT:\n{ddb_rw_proc.stdout}")
+                dec = json.JSONDecoder()
+                idx = 0
+                last_json = []
+                out_str = ddb_rw_proc.stdout.strip()
+                while idx < len(out_str):
+                    while idx < len(out_str) and out_str[idx].isspace():
+                        idx += 1
+                    if idx >= len(out_str):
+                        break
+                    last_json, idx = dec.raw_decode(out_str, idx)
+                print("  DuckDB live CRUD read-back:", last_json)
+                assert len(last_json) == 1 and last_json[0]["id"] == 3 and last_json[0]["score"] == 300, last_json
+
+                # Clean up sql_rw_e2e via native SQL DROP TABLE
+                cleanup_res = subprocess.run(
+                    [milvus_sql_bin, "-c", f"ATTACH '{attach_uri}' AS prod (TOKEN = '{tok}'); DROP TABLE IF EXISTS prod.sql_rw_e2e;"],
+                    capture_output=True, text=True,
+                )
+                assert cleanup_res.returncode == 0, cleanup_res.stderr
+                print("[PASS] Full Read-Write + Non-Snapshot Real-Time Growing E2E succeeded on both milvus-sql and DuckDB!")
             assert int(cstats["t4_remote_reads"]) > 0, cstats
             assert int(cstats["t4_mem_hits"]) > 0, cstats
             assert int(cstats["tantivy_zero_unpack_opens"]) >= 2, cstats

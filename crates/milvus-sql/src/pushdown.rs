@@ -53,12 +53,13 @@ use datafusion::sql::sqlparser::dialect::PostgreSqlDialect;
 use datafusion::sql::sqlparser::parser::Parser;
 use milvus_reader_core::{
     CmpOp, FilterExpr, LiteralValue, LocalHybridSearchRequest, LocalTextSearchRequest,
-    LocalVectorSearchRequest, float_query_to_vector_buffer, search_segments_hybrid,
-    search_segments_local, search_segments_text,
+    LocalVectorSearchRequest, filter_expr_to_milvus_expr, float_query_to_vector_buffer,
+    search_segments_hybrid, search_segments_local, search_segments_text,
 };
 use milvus_tantivy::TextSearchMode;
 use uuid::Uuid;
 
+use crate::live_provider::MilvusLiveTableProvider;
 use crate::provider::MilvusTableProvider;
 
 #[derive(Debug, Clone)]
@@ -90,14 +91,16 @@ enum DetectedPushdown {
     Text(TextCallSpec),
 }
 
-/// Attempt to accelerate a SQL query via in-process Knowhere / Tantivy / Hybrid pushdown.
+/// Attempt to accelerate a SQL query via in-process Knowhere / Tantivy / Hybrid pushdown
+/// (for Snapshot/StorageV3 tables) OR live Milvus 3.0 RPC ANN pushdown (for Live/Attached tables).
 /// Returns `Ok(Some(batches))` if accelerated, or `Ok(None)` to fall back to standard DataFusion.
 pub async fn try_execute_index_pushdown(
     ctx: &SessionContext,
     tables: &HashMap<String, Arc<MilvusTableProvider>>,
+    live_tables: &HashMap<String, Arc<MilvusLiveTableProvider>>,
     sql: &str,
 ) -> DfResult<Option<Vec<RecordBatch>>> {
-    if tables.is_empty() {
+    if tables.is_empty() && live_tables.is_empty() {
         return Ok(None);
     }
 
@@ -111,17 +114,27 @@ pub async fn try_execute_index_pushdown(
         return Ok(None);
     };
 
-    // Only rewrite single-table SELECT against a registered MilvusTableProvider.
-    let table_name = match extract_single_table_name(query) {
+    // Only rewrite single-table SELECT against a registered Milvus table (snapshot or live).
+    let (full_name, short_name) = match extract_single_table_names(query) {
         Some(n) => n,
         None => return Ok(None),
     };
-    let Some(provider) = tables
-        .get(&table_name)
-        .or_else(|| tables.get(&table_name.to_ascii_lowercase()))
-    else {
+
+    let snapshot_provider = tables
+        .get(&full_name)
+        .or_else(|| tables.get(&full_name.to_ascii_lowercase()))
+        .or_else(|| tables.get(&short_name))
+        .or_else(|| tables.get(&short_name.to_ascii_lowercase()));
+
+    let live_provider = live_tables
+        .get(&full_name)
+        .or_else(|| live_tables.get(&full_name.to_ascii_lowercase()))
+        .or_else(|| live_tables.get(&short_name))
+        .or_else(|| live_tables.get(&short_name.to_ascii_lowercase()));
+
+    if snapshot_provider.is_none() && live_provider.is_none() {
         return Ok(None);
-    };
+    }
 
     let Some(pushdown) = detect_pushdown(query) else {
         return Ok(None);
@@ -142,6 +155,49 @@ pub async fn try_execute_index_pushdown(
     } else {
         requested_k
     };
+
+    // Live Milvus REST v2 vector ANN pushdown (no Snapshot needed; sees Growing + Sealed!)
+    if let (None, Some(live_tbl)) = (snapshot_provider, live_provider) {
+        let DetectedPushdown::Vector(spec) = &pushdown else {
+            return Ok(None);
+        };
+        let milvus_filter = push_filter.as_ref().map(filter_expr_to_milvus_expr);
+        let batch = live_tbl
+            .rest
+            .search_live(
+                &live_tbl.collection_name,
+                &spec.vector_column,
+                &spec.query_vec,
+                fetch_k,
+                milvus_filter.as_deref(),
+                spec.metric_type.as_deref(),
+                live_tbl.consistency_level.as_deref(),
+                &live_tbl.description.arrow_schema,
+            )
+            .await
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+        let tmp_name = format!("__milvus_live_idx_{}", Uuid::new_v4().simple());
+        rewrite_query_for_tmp(query, &tmp_name, &pushdown);
+        let rewritten_sql = query.to_string();
+        let schema = batch.schema();
+        let partitions = if batch.num_rows() == 0 {
+            vec![vec![]]
+        } else {
+            vec![vec![batch]]
+        };
+        let mem = MemTable::try_new(schema, partitions)?;
+        ctx.register_table(&tmp_name, Arc::new(mem))?;
+        let exec_result = async {
+            let df = ctx.sql(&rewritten_sql).await?;
+            df.collect().await
+        }
+        .await;
+        let _ = ctx.deregister_table(&tmp_name);
+        return Ok(Some(exec_result?));
+    }
+
+    let provider = snapshot_provider.unwrap();
 
     // Execute the in-process index search via milvus-reader-core.
     let batch = match &pushdown {
@@ -247,7 +303,7 @@ pub async fn try_execute_index_pushdown(
 // AST Inspection Helpers
 // ===========================================================================
 
-fn extract_single_table_name(query: &Query) -> Option<String> {
+fn extract_single_table_names(query: &Query) -> Option<(String, String)> {
     let SetExpr::Select(select) = query.body.as_ref() else {
         return None;
     };
@@ -255,9 +311,41 @@ fn extract_single_table_name(query: &Query) -> Option<String> {
         return None;
     }
     match &select.from[0].relation {
-        TableFactor::Table { name, .. } => Some(name.0.last()?.to_string().trim_matches('"').to_string()),
+        TableFactor::Table { name, .. } => {
+            let parts: Vec<String> = name
+                .0
+                .iter()
+                .map(|p| p.to_string().trim_matches('"').to_string())
+                .collect();
+            let short = parts.last()?.clone();
+            let full = parts.join(".");
+            Some((full, short))
+        }
         _ => None,
     }
+}
+
+/// Parse a SQL `WHERE` predicate string (e.g. `id = 10 AND category = 'infra'`)
+/// into a Milvus 3.0 boolean filter expression (`(id == 10) && (category == "infra")`).
+pub fn parse_sql_where_to_milvus_filter(where_sql: &str) -> DfResult<String> {
+    let probe = format!("SELECT 1 FROM __t WHERE {where_sql}");
+    let stmts = Parser::parse_sql(&PostgreSqlDialect {}, &probe)
+        .map_err(|e| DataFusionError::Plan(format!("invalid WHERE predicate {where_sql:?}: {e}")))?;
+    let Some(Statement::Query(query)) = stmts.into_iter().next() else {
+        return Err(DataFusionError::Plan("failed to parse WHERE predicate".into()));
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(DataFusionError::Plan("failed to parse WHERE predicate".into()));
+    };
+    let Some(sel) = &select.selection else {
+        return Err(DataFusionError::Plan("empty WHERE predicate".into()));
+    };
+    let filter = sql_expr_to_filter(sel).ok_or_else(|| {
+        DataFusionError::Plan(format!(
+            "WHERE predicate {where_sql:?} cannot be translated to a Milvus filter expression"
+        ))
+    })?;
+    Ok(filter_expr_to_milvus_expr(&filter))
 }
 
 fn extract_limit(query: &Query) -> Option<usize> {

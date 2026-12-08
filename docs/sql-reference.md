@@ -8,11 +8,57 @@
 
 ## Part I — Native FDAP SQL (`milvus-sql` / Flight SQL)
 
-### 1. Table Management DDL
+### 1. Catalog Mounting (`ATTACH` / `DETACH`) & Online Read-Write DDL/DML (No Snapshot!)
 
-#### `CREATE [OR REPLACE] EXTERNAL TABLE ... STORED AS MILVUS`
+Mount an entire live Milvus 3.0 database in one SQL statement — automatically discovering all collections and enabling **real-time Growing + Sealed reads and writes with zero Snapshot creation**:
 
-Mounts a Milvus 3.0 Snapshot OCF (`*.json`), a single StorageV3 segment directory, or a live Milvus 3.0 collection (`milvus://...`) as a standard SQL table.
+```sql
+ATTACH 'milvus://milvus-host:19530/default' AS prod (
+    TOKEN = 'root:Milvus',
+    READ_MODE = 'live',            -- real-time Growing + Sealed (no snapshot!)
+    CONSISTENCY_LEVEL = 'Strong'
+);
+
+-- Create a collection in Milvus 3.0 (auto-creates AUTOINDEX on vector columns; TEXT enables BM25 analyzer+match)
+CREATE TABLE [IF NOT EXISTS] prod.articles (
+    id BIGINT PRIMARY KEY,
+    category VARCHAR,
+    score BIGINT,
+    body TEXT,
+    embedding FLOAT[16]
+);
+
+-- Insert literal rows OR stream from any DataFusion SQL query / Parquet / CSV / JOIN
+INSERT INTO prod.articles (id, category, score, body, embedding)
+VALUES (1, 'infra', 100, 'real-time growing row', [1.0, 0.0, ...]);
+
+INSERT INTO prod.articles
+SELECT id, category, score, body, embedding FROM read_parquet('/data/batch.parquet');
+
+-- Upsert by primary key
+UPSERT INTO prod.articles (id, category, score, body, embedding)
+VALUES (1, 'infra', 999, 'updated row', [1.0, 0.0, ...]);
+
+-- Real-time Growing + Sealed SELECT and Vector ANN search (pushed to Milvus REST v2, zero snapshot)
+SELECT id, category, score FROM prod.articles WHERE category = 'infra';
+SELECT id, vector_distance(embedding, [1.0, 0.0, ...]) AS dist
+FROM prod.articles WHERE category = 'infra' ORDER BY dist ASC LIMIT 5;
+
+-- Delete rows with SQL WHERE
+DELETE FROM prod.articles WHERE id = 1;
+
+-- Administrative commands
+FLUSH TABLE prod.articles;
+LOAD TABLE prod.articles;
+DROP TABLE IF EXISTS prod.articles;
+DETACH prod;
+```
+
+Supported SQL column types in `CREATE TABLE`: `BIGINT`/`INT64`, `INT`/`INTEGER`, `SMALLINT`, `TINYINT`, `FLOAT`, `DOUBLE`, `BOOLEAN`, `VARCHAR[(max_len)]`, `TEXT` (enables Milvus BM25 `enable_analyzer` + `enable_match`), `JSON`, `FLOAT[dim]`, `TINYINT[dim]`, `BINARY[dim]`.
+
+### 1.1 External Table Mounting (`CREATE EXTERNAL TABLE ... STORED AS MILVUS`)
+
+Mounts a Milvus 3.0 Snapshot OCF (`*.json`), a single StorageV3 segment directory, or a live Milvus 3.0 collection (`milvus://...` with `'read_mode' 'live'` or `'snapshot'`) as a standard SQL table.
 
 ```sql
 CREATE [OR REPLACE] EXTERNAL TABLE [IF NOT EXISTS] <table_name>
@@ -219,7 +265,20 @@ All remote-capable table functions accept optional S3 overrides (when omitted, s
 - **`milvus_search(endpoint, collection, vector: FLOAT[], anns_field := '', top_k := 10, filter := '', metric_type := '', db_name := 'default', token := '')`**
   - Live indexed ANN search via Milvus REST v2 (`POST /v2/vectordb/entities/search`), ready to `JOIN` with local DuckDB tables or lakehouse scans.
 
-### 4. Analyzer & Utility Functions in DuckDB
+### 4. Real-Time (Non-Snapshot) Read-Write CRUD Functions in DuckDB
+
+- **`milvus_live_query(endpoint, collection, filter := '', limit := 1000, offset := 0, db_name := 'default', token := '', consistency := 'Strong')`**
+  - Real-time query seeing both Growing and Sealed data with Strong consistency (**zero Snapshot created**), returned via zero-copy Arrow.
+- **`CALL milvus_insert(endpoint, collection, data_json, db_name := 'default', token := '')`**
+  - Insert JSON row object or array of objects into Milvus via StreamingNode/WAL.
+- **`CALL milvus_upsert(endpoint, collection, data_json, db_name := 'default', token := '')`**
+  - Upsert JSON row(s) by primary key.
+- **`CALL milvus_delete(endpoint, collection, filter, db_name := 'default', token := '')`**
+  - Delete entities matching a Milvus boolean filter expression (e.g. `'id == 10'`).
+- **`CALL milvus_flush(endpoint, collection, db_name := 'default', token := '')`**
+  - Flush Growing segments to StorageV3.
+
+### 5. Analyzer & Utility Functions in DuckDB
 
 - `CALL milvus_create_analyzer(name, preset := '', tokenizer := '', mode := 'exact', hmm := true, dict := NULL, dict_path := '', min_gram := 2, max_gram := 3, prefix_only := false, pattern := '', split_pattern := '', tokenize_on_chars := NULL, filters := NULL, stop_words := NULL, stemmer := '', synonyms := NULL, regex_pattern := '', regex_replacement := '', min_length := 0, max_length := 0, config_json := '')`
 - `CALL milvus_drop_analyzer(name)`

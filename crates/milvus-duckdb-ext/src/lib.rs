@@ -20,6 +20,7 @@ pub fn register(extension: &Extension) -> Result<()> {
     functions::vector_search::register(extension)?;
     functions::text_search::register(extension)?;
     functions::analyzer::register(extension)?;
+    functions::live_crud::register(extension)?;
     Ok(())
 }
 
