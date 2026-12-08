@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/milvus-vortex-layout",
+    "crates/milvus-knowhere",
+    "crates/milvus-tantivy",
+    "crates/milvus-reader-core",
+    "crates/milvus-duckdb-ext",
+]
+default-members = [
+    "crates/milvus-vortex-layout",
+    "crates/milvus-knowhere",
+    "crates/milvus-tantivy",
+    "crates/milvus-reader-core",
+    "crates/milvus-duckdb-ext",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92.0"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Workspace crates
+milvus-vortex-layout = { path = "crates/milvus-vortex-layout" }
+milvus-knowhere = { path = "crates/milvus-knowhere" }
+milvus-tantivy = { path = "crates/milvus-tantivy" }
+milvus-reader-core = { path = "crates/milvus-reader-core" }
+
+# DuckDB 2.0.1 C Extension API v2
+duckdb-neo = { version = "~0.20001.0", features = ["build-extension"] }
+duckdb-loadable-macros = { version = "~1.20001.0", features = ["neo"] }
+
+# Arrow & Parquet 58 (aligned with milvus-storage main)
+arrow = "58.0.0"
+arrow-array = { version = "58.0.0", features = ["ffi"] }
+arrow-schema = "58.0.0"
+parquet = { version = "58.0.0", features = ["arrow", "async", "object_store"] }
+
+# Vortex (aligned with milvus-storage main: 953f0b5f)
+vortex = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a", features = ["tokio", "object_store"] }
+vortex-btrblocks = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a" }
+vortex-compressor = { git = "https://github.com/zilliztech/vortex", rev = "059feb02ddb7463370f25a1f2416ba4def37b61a" }
+
+# Tantivy (aligned with Milvus 3.0 tantivy-binding V7)
+tantivy = { git = "https://github.com/zilliztech/tantivy.git", rev = "e52ef79b91149dddbd38d889f7a7a2ef7269cf38" }
+
+# Object storage, manifest & async runtime
+object_store = { version = "0.13", features = ["aws", "gcp", "azure", "http"] }
+t4 = { version = "0.3.2", default-features = false }
+apache-avro = "0.17"
+async-stream = "0.3"
+async-trait = "0.1"
+bytes = "1"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "macros", "net"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+half = "2"
+
+[profile.release]
+lto = "thin"
+strip = true

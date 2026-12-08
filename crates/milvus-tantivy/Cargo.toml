@@ -1,0 +1,18 @@
+[package]
+name = "milvus-tantivy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Milvus 3.0 V7 Tantivy full-text (BM25/Phrase/Fuzzy) and scalar INVERTED/NGRAM index reader"
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tantivy.workspace = true
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

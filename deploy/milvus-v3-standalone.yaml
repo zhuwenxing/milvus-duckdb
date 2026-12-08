@@ -1,0 +1,114 @@
+# Dedicated single-node etcd Deployment for Milvus 3.0 Standalone verification
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: milvus-duckdb-v3-ext-etcd
+  namespace: default
+  labels:
+    app: milvus-duckdb-v3-ext-etcd
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: milvus-duckdb-v3-ext-etcd
+  template:
+    metadata:
+      labels:
+        app: milvus-duckdb-v3-ext-etcd
+    spec:
+      containers:
+        - name: etcd
+          image: docker.io/milvusdb/etcd:3.5.25-r1
+          env:
+            - name: ALLOW_NONE_AUTHENTICATION
+              value: "yes"
+            - name: ETCD_AUTO_COMPACTION_MODE
+              value: revision
+            - name: ETCD_AUTO_COMPACTION_RETENTION
+              value: "1000"
+            - name: ETCD_QUOTA_BACKEND_BYTES
+              value: "4294967296"
+            - name: ETCD_LISTEN_CLIENT_URLS
+              value: "http://0.0.0.0:2379"
+            - name: ETCD_ADVERTISE_CLIENT_URLS
+              value: "http://milvus-duckdb-v3-ext-etcd:2379"
+          ports:
+            - name: client
+              containerPort: 2379
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: milvus-duckdb-v3-ext-etcd
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: milvus-duckdb-v3-ext-etcd
+  ports:
+    - name: client
+      port: 2379
+      targetPort: 2379
+---
+# Milvus 3.0 Standalone (StorageV3 + Vortex v2 + Parquet Deltalog + Segment-Rooted Manifest Indexes)
+apiVersion: milvus.io/v1beta1
+kind: Milvus
+metadata:
+  name: milvus-duckdb-v3
+  namespace: default
+  labels:
+    app: milvus
+spec:
+  mode: standalone
+  config:
+    common:
+      security:
+        authorizationEnabled: true
+      storage:
+        useLoonFFI: true
+    dataCoord:
+      index:
+        writeSegmentIndexToManifest: true
+    dataNode:
+      storage:
+        format: vortex
+        deltalog: parquet
+  components:
+    # Replace with your Milvus 3.0 image tag
+    image: milvusdb/milvus:master-latest
+    version: "3.0.0"
+    standalone:
+      replicas: 1
+      serviceType: LoadBalancer
+      resources:
+        limits:
+          cpu: '2'
+          memory: 8Gi
+        requests:
+          cpu: '2'
+          memory: 8Gi
+  dependencies:
+    etcd:
+      external: true
+      endpoints:
+        - milvus-duckdb-v3-ext-etcd.default:2379
+    storage:
+      inCluster:
+        values:
+          mode: standalone
+          service:
+            type: LoadBalancer
+          resources:
+            requests:
+              memory: 256Mi
+          persistence:
+            size: 20Gi
+        deletionPolicy: Delete
+        pvcDeletion: true

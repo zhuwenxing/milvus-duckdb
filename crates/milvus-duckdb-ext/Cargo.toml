@@ -1,0 +1,25 @@
+[package]
+name = "milvus-duckdb-ext"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "DuckDB 2.0.1 C API v2 extension for Milvus 3.0 StorageV3 (FDAV/P stack)"
+
+[lib]
+name = "milvus"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+arrow.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+duckdb-loadable-macros.workspace = true
+duckdb-neo.workspace = true
+futures.workspace = true
+half.workspace = true
+libduckdb-sys = "~1.20001.0"
+milvus-knowhere.workspace = true
+milvus-tantivy.workspace = true
+milvus-reader-core.workspace = true
+tokio.workspace = true

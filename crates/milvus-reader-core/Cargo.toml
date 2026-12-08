@@ -1,0 +1,41 @@
+[package]
+name = "milvus-reader-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure-Rust Milvus 3.0 StorageV3 reader (Vortex + Parquet + Arrow 58 + Tombstone + Late Materialization)"
+
+[features]
+default = ["knowhere", "tantivy", "t4-cache"]
+knowhere = ["dep:milvus-knowhere"]
+tantivy = ["dep:milvus-tantivy"]
+t4-cache = ["dep:t4"]
+t4-io-uring = ["t4-cache", "t4/io-uring"]
+
+[dependencies]
+apache-avro.workspace = true
+arrow.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+half.workspace = true
+milvus-knowhere = { workspace = true, optional = true }
+milvus-tantivy = { workspace = true, optional = true }
+milvus-vortex-layout.workspace = true
+object_store.workspace = true
+parquet.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+t4 = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+vortex.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

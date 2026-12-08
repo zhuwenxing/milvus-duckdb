@@ -1,0 +1,16 @@
+[package]
+name = "milvus-vortex-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Milvus StorageV3 custom Vortex layout (milvus.v2_zoned_row_group) and session builder"
+
+[dependencies]
+async-stream.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+tokio.workspace = true
+vortex.workspace = true
+vortex-btrblocks.workspace = true
+vortex-compressor.workspace = true

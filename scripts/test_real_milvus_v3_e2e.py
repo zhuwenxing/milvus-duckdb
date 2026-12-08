@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Live end-to-end verification of `milvus.duckdb_extension` against a REAL
+Milvus 3.0 instance (StorageV3 + Vortex v2 + Parquet deltalog + segment-rooted
+_index/ + _stats/text_index + Snapshot REST v2 + MinIO S3).
+
+Usage:
+  python3 scripts/test_real_milvus_v3_e2e.py \
+    --ext /out/milvus.duckdb_extension \
+    --milvus-endpoint http://<milvus-lb>:19530 \
+    --token root:Milvus \
+    --s3-endpoint http://<minio-lb>:9000 \
+    --s3-bucket <bucket-from-user-yaml> \
+    --s3-access-key minioadmin \
+    --s3-secret-key minioadmin
+"""
+
+import argparse
+import base64
+import json
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+
+def rest_post(endpoint: str, path: str, payload: dict, token: str, retries: int = 10) -> dict:
+    url = endpoint.rstrip("/") + path
+    body = json.dumps(payload).encode("utf-8")
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    for attempt in range(retries):
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"HTTP {exc.code} on {path}: {err_body}") from exc
+        code = data.get("code", 0)
+        if code == 1807 and attempt + 1 < retries:
+            print(f"  [retry {attempt + 1}/{retries}] rate-limited on {path}, sleeping 5s...")
+            time.sleep(5)
+            continue
+        if code != 0:
+            raise RuntimeError(f"Milvus REST error on {path}: {json.dumps(data)}")
+        return data
+    raise RuntimeError(f"Exhausted retries on {path}")
+
+
+def run_duckdb_json(ext_path: str, sql: str):
+    cmd = ["duckdb", "-unsigned", "-json", "-c", f"LOAD '{ext_path}'; {sql}"]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"DuckDB failed (rc={res.returncode}):\nSQL: {sql}\nSTDERR:\n{res.stderr}\nSTDOUT:\n{res.stdout}"
+        )
+    out = res.stdout.strip()
+    return json.loads(out) if out else []
+
+
+def qvec(base_id: float, dim: int = 16) -> str:
+    vals = [f"{base_id + d * 0.05:.4f}" for d in range(dim)]
+    return "[" + ", ".join(vals) + "]::FLOAT[]"
+
+
+def make_i8_vec(row_id: int, dim: int = 16) -> list[int]:
+    """Strictly unique 16-D INT8 vector for every row_id in [0, 4096)."""
+    v = [(row_id % 64) - 32, ((row_id // 64) % 64) - 32]
+    for d in range(2, dim):
+        v.append(((row_id + d) % 16) - 8)
+    return v
+
+
+def qvec_i8(target_id: int, dim: int = 16) -> str:
+    vals = [f"{iv}::TINYINT" for iv in make_i8_vec(target_id, dim)]
+    return "[" + ", ".join(vals) + "]"
+
+
+def qblob_u64(target_id: int) -> str:
+    raw = struct.pack("<Q", target_id)
+    esc = "".join(f"\\x{b:02X}" for b in raw)
+    return f"'{esc}'::BLOB"
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--ext", required=True)
+    p.add_argument("--milvus-endpoint", required=True)
+    p.add_argument("--token", default="root:Milvus")
+    p.add_argument("--s3-endpoint", required=True)
+    p.add_argument("--s3-bucket", required=True)
+    p.add_argument("--s3-region", default="us-east-1")
+    p.add_argument("--s3-access-key", default="minioadmin")
+    p.add_argument("--s3-secret-key", default="minioadmin")
+    p.add_argument("--collection", default="duckdb_v3_live_e2e")
+    args = p.parse_args()
+
+    ep = args.milvus_endpoint
+    tok = args.token
+    col = args.collection
+    snap_name = f"snap_{col}_{int(time.time())}"
+
+    print(f"=== [1/6] Recreating real Milvus 3.0 collection '{col}' on {ep} ===")
+    try:
+        rest_post(ep, "/v2/vectordb/collections/drop", {"collectionName": col}, tok)
+    except Exception:
+        pass
+
+    rest_post(
+        ep,
+        "/v2/vectordb/collections/create",
+        {
+            "collectionName": col,
+            "schema": {
+                "autoId": False,
+                "enableDynamicField": True,
+                "fields": [
+                    {"fieldName": "id", "dataType": "Int64", "isPrimary": True},
+                    {
+                        "fieldName": "category",
+                        "dataType": "VarChar",
+                        "elementTypeParams": {"max_length": "64"},
+                    },
+                    {"fieldName": "score", "dataType": "Int64"},
+                    {
+                        "fieldName": "body",
+                        "dataType": "VarChar",
+                        "elementTypeParams": {
+                            "max_length": "1024",
+                            "enable_analyzer": "true",
+                            "enable_match": "true",
+                        },
+                    },
+                    {
+                        "fieldName": "embedding",
+                        "dataType": "FloatVector",
+                        "elementTypeParams": {"dim": "16"},
+                    },
+                    {
+                        "fieldName": "i8_vec",
+                        "dataType": "Int8Vector",
+                        "elementTypeParams": {"dim": "16"},
+                    },
+                    {
+                        "fieldName": "bin_vec",
+                        "dataType": "BinaryVector",
+                        "elementTypeParams": {"dim": "64"},
+                    },
+                ],
+            },
+            "indexParams": [
+                {
+                    "fieldName": "embedding",
+                    "indexName": "idx_emb_hnsw",
+                    "metricType": "L2",
+                    "indexType": "HNSW",
+                    "params": {"M": 16, "efConstruction": 64},
+                },
+                {
+                    "fieldName": "i8_vec",
+                    "indexName": "idx_i8_hnsw",
+                    "metricType": "L2",
+                    "indexType": "HNSW",
+                    "params": {"M": 16, "efConstruction": 64},
+                },
+                {
+                    "fieldName": "bin_vec",
+                    "indexName": "idx_bin_flat",
+                    "metricType": "HAMMING",
+                    "indexType": "BIN_FLAT",
+                    "params": {},
+                },
+                {
+                    "fieldName": "category",
+                    "indexName": "idx_cat_inv",
+                    "indexType": "INVERTED",
+                },
+            ],
+        },
+        tok,
+    )
+
+    total_rows = 1200  # > Milvus default minSegmentRowsToEnableIndex (1024) so real Knowhere _index/ files are built!
+    print(f"=== [2/6] Inserting {total_rows} rows (FP32 + INT8 + BIN1 + TEXT + dynamic $meta) + flushing ===")
+    rows = []
+    for i in range(total_rows):
+        cat = "even" if i % 2 == 0 else "odd"
+        if i == 10:
+            body = "milvus milvus vortex hybrid search deleted row"
+        elif i == 12:
+            body = "milvus milvus vortex columnar database hybrid search engine"
+        elif i == 8:
+            body = "milvus vector search with duckdb extension"
+        elif i == 42:
+            body = "binary hamming index verification document"
+        else:
+            body = f"standard storage v3 document number {i} category {cat}"
+
+        fp32 = [float(i) + d * 0.05 for d in range(16)]
+        i8_list = make_i8_vec(i, 16)
+        bin_bytes = list(struct.pack("<Q", i))
+
+        rows.append(
+            {
+                "id": i,
+                "category": cat,
+                "score": i * 10,
+                "body": body,
+                "embedding": fp32,
+                "i8_vec": i8_list,
+                "bin_vec": bin_bytes,
+                "dyn_tag": f"tag_{i % 5}",
+            }
+        )
+
+    for start in range(0, len(rows), 400):
+        rest_post(ep, "/v2/vectordb/entities/insert", {"collectionName": col, "data": rows[start : start + 400]}, tok)
+    rest_post(ep, "/v2/vectordb/collections/flush", {"collectionName": col}, tok)
+
+    # Delete id=10 and flush so a real StorageV3 Parquet tombstone is persisted!
+    # Milvus default flush rate limiter is 0.1 req/s (1 flush per 10s).
+    rest_post(ep, "/v2/vectordb/entities/delete", {"collectionName": col, "filter": "id == 10"}, tok)
+    time.sleep(11)
+    rest_post(ep, "/v2/vectordb/collections/flush", {"collectionName": col}, tok)
+
+    print("=== [3/6] Waiting for Milvus 3.0 index builds & collection load ===")
+    deadline = time.time() + 180
+    printed_raw = False
+    while time.time() < deadline:
+        idx_names = ["idx_emb_hnsw", "idx_i8_hnsw", "idx_bin_flat", "idx_cat_inv"]
+        all_ready = True
+        states = {}
+        for name in idx_names:
+            resp = rest_post(
+                ep,
+                "/v2/vectordb/indexes/describe",
+                {"collectionName": col, "indexName": name},
+                tok,
+            )
+            info = (resp.get("data") or [{}])[0]
+            if not printed_raw:
+                print(f"  raw describe({name}): {json.dumps(info)}")
+            st = info.get("indexState", "")
+            # Go protobuf JSON omits zero-valued pendingIndexRows (omitempty), so default to 0.
+            pending = int(info.get("pendingIndexRows", 0))
+            indexed = int(info.get("indexedRows", 0))
+            total = int(info.get("totalRows", 0))
+            states[name] = f"{st}(indexed={indexed}/{total},pending={pending})"
+            if st != "Finished" or pending != 0 or (total > 0 and indexed < total):
+                all_ready = False
+        printed_raw = True
+        print("  index states:", states)
+        if all_ready:
+            break
+        time.sleep(3)
+    else:
+        raise RuntimeError(f"Timed out waiting for Milvus indexes: {states}")
+
+    # Wait for load state
+    for _ in range(30):
+        resp = rest_post(ep, "/v2/vectordb/collections/get_load_state", {"collectionName": col}, tok)
+        if resp.get("data", {}).get("loadState") == "LoadStateLoaded":
+            break
+        time.sleep(2)
+
+    print("=== [4/6] Creating real Milvus 3.0 Snapshot v6+ & inspecting MinIO S3 path ===")
+    rest_post(ep, "/v2/vectordb/snapshots/create", {"collectionName": col, "snapshotName": snap_name}, tok)
+    desc = rest_post(
+        ep,
+        "/v2/vectordb/snapshots/describe",
+        {"collectionName": col, "snapshotName": snap_name},
+        tok,
+    )
+    snap_data = desc.get("data", {})
+    print("  snapshot describe:", json.dumps(snap_data, indent=2))
+    s3_loc = snap_data.get("s3_location") or snap_data.get("s3Location") or ""
+    if not s3_loc:
+        raise RuntimeError(f"Missing s3_location in snapshot describe: {snap_data}")
+    if s3_loc.startswith(("s3://", "s3a://", "minio://")):
+        snap_uri = s3_loc
+    else:
+        snap_uri = f"s3://{args.s3_bucket}/{s3_loc.lstrip('/')}"
+    print(f"  resolved snapshot S3 URI: {snap_uri}")
+
+    s3_named = (
+        f"s3_endpoint := '{args.s3_endpoint}', "
+        f"s3_region := '{args.s3_region}', "
+        f"s3_access_key := '{args.s3_access_key}', "
+        f"s3_secret_key := '{args.s3_secret_key}', "
+        f"s3_allow_http := true"
+    )
+
+    try:
+        print("=== [5/6] Running DuckDB 2.0.1 live cold scan + snapshot + manifest + index inspection ===")
+        snap_info = run_duckdb_json(
+            args.ext, f"SELECT * FROM milvus_snapshot_info('{snap_uri}', {s3_named});"
+        )
+        print("  milvus_snapshot_info:", json.dumps(snap_info, indent=2))
+        assert len(snap_info) >= 1, snap_info
+
+        # Inspect ALL real Milvus 3.0 indexes (Snapshot OCF index_files + StorageV3 _index/_stats) on MinIO!
+        m_info = run_duckdb_json(
+            args.ext,
+            f"SELECT * FROM milvus_index_info('{snap_uri}', {s3_named});",
+        )
+        print("  REAL Milvus 3.0 milvus_index_info:", json.dumps(m_info, indent=2))
+
+        # Test A: milvus_live_scan (full RAII create -> pin -> describe -> parallel scan -> unpin -> drop)
+        live_rows = run_duckdb_json(
+            args.ext,
+            f"""
+            SELECT count(*) AS cnt,
+                   sum(CASE WHEN id = 10 THEN 1 ELSE 0 END) AS deleted_cnt,
+                   min(id) AS min_id,
+                   max(id) AS max_id
+            FROM milvus_live_scan(
+                '{ep}', '{col}',
+                token := '{tok}',
+                {s3_named}
+            );
+            """,
+        )
+        print("  milvus_live_scan:", live_rows)
+        assert int(live_rows[0]["cnt"]) == total_rows - 1, live_rows
+        assert int(live_rows[0]["deleted_cnt"]) == 0, live_rows
+
+        print("=== [6/6] Running in-process Knowhere (FP32/INT8/BIN1) + Tantivy BM25 + Hybrid RRF vs live Milvus REST v2! ===")
+        q10 = qvec(10.0)
+        q42_bin = qblob_u64(42)
+        q17_i8 = qvec_i8(17)
+
+        sql_all = f"""
+        CREATE TEMP TABLE local_hnsw AS
+          SELECT id, category, round(_distance, 4) AS dist, _index_used
+          FROM milvus_vector_search('{snap_uri}', 'embedding', {q10}, top_k := 3, filter := 'category = ''even''', {s3_named});
+
+        CREATE TEMP TABLE remote_hnsw AS
+          SELECT rank, id, round(distance, 4) AS dist
+          FROM milvus_search('{ep}', '{col}', {q10}, anns_field := 'embedding', top_k := 3, filter := 'category == "even"', token := '{tok}');
+
+        CREATE TEMP TABLE local_i8 AS
+          SELECT id, round(_distance, 4) AS dist, _index_used
+          FROM milvus_vector_search_int8('{snap_uri}', 'i8_vec', {q17_i8}, top_k := 2, {s3_named});
+
+        CREATE TEMP TABLE local_bin AS
+          SELECT id, round(_distance, 4) AS dist, _index_used
+          FROM milvus_vector_search_bytes('{snap_uri}', 'bin_vec', {q42_bin}, top_k := 2, {s3_named});
+
+        SELECT json_object(
+          'local_hnsw', (SELECT list(struct_pack(id := id, category := category, dist := dist, idx := _index_used)) FROM local_hnsw),
+          'remote_hnsw', (SELECT list(struct_pack(rank := rank, id := id, dist := dist)) FROM remote_hnsw),
+          'local_i8', (SELECT list(struct_pack(id := id, dist := dist, idx := _index_used)) FROM local_i8),
+          'local_bin', (SELECT list(struct_pack(id := id, dist := dist, idx := _index_used)) FROM local_bin),
+          'vec_stats', milvus_index_stats(),
+          'text_stats', milvus_text_index_stats(),
+          'pruning_stats', milvus_pruning_stats()
+        ) AS payload;
+        """
+        out = run_duckdb_json(args.ext, sql_all)
+        raw = out[0]["payload"]
+        payload = raw if isinstance(raw, dict) else json.loads(raw)
+        print("  LIVE MILVUS 3.0 COMPARISON PAYLOAD:", json.dumps(payload, indent=2))
+
+        local_ids = [r["id"] for r in payload["local_hnsw"]]
+        remote_ids = [int(r["id"]) for r in payload["remote_hnsw"]]
+        assert 10 not in local_ids, payload["local_hnsw"]
+        assert set(local_ids[:2]) == set(remote_ids[:2]), (local_ids, remote_ids)
+        assert payload["local_i8"][0]["id"] == 17 and payload["local_i8"][0]["dist"] == 0.0, payload["local_i8"]
+        assert payload["local_bin"][0]["id"] == 42 and payload["local_bin"][0]["dist"] == 0.0, payload["local_bin"]
+
+        # If Milvus published _stats/text_index.*, also verify in-process Tantivy BM25 & Hybrid RRF!
+        has_text_idx = any(r["index_type"] == "TANTIVY_BM25" for r in m_info)
+        if has_text_idx:
+            hyb_sql = f"""
+            CREATE TEMP TABLE local_bm25 AS
+              SELECT id, round(_score, 4) AS score, _index_used
+              FROM milvus_text_search('{snap_uri}', 'body', 'milvus vortex hybrid', top_k := 3, {s3_named});
+            CREATE TEMP TABLE local_hybrid AS
+              SELECT id, category, round(_rrf_score, 6) AS rrf, round(_vector_distance, 4) AS vdist, round(_bm25_score, 4) AS bm25, _index_used
+              FROM milvus_hybrid_search('{snap_uri}', 'embedding', {q10}, 'body', 'milvus vortex hybrid', top_k := 3, text_weight := 1.5, filter := 'category = ''even''', {s3_named});
+            SELECT json_object(
+              'bm25', (SELECT list(struct_pack(id := id, score := score, idx := _index_used)) FROM local_bm25),
+              'hybrid', (SELECT list(struct_pack(id := id, category := category, rrf := rrf, vdist := vdist, bm25 := bm25, idx := _index_used)) FROM local_hybrid),
+              'text_stats', milvus_text_index_stats(),
+              'cache_stats', milvus_cache_stats()
+            ) AS payload;
+            """
+            hout = run_duckdb_json(args.ext, hyb_sql)
+            hraw = hout[0]["payload"]
+            hpay = hraw if isinstance(hraw, dict) else json.loads(hraw)
+            print("  LIVE MILVUS 3.0 TANTIVY BM25 + HYBRID RRF + T4 CACHE:", json.dumps(hpay, indent=2))
+            assert hpay["bm25"][0]["id"] == 12, hpay["bm25"]
+            assert hpay["hybrid"][0]["id"] == 12, hpay["hybrid"]
+            cstats = dict(kv.split("=", 1) for kv in hpay["cache_stats"].split(","))
+            assert cstats["t4_enabled"] == "true", cstats
+            assert int(cstats["t4_instances"]) >= 1, cstats
+            assert int(cstats["t4_fallbacks"]) == 0, cstats
+            assert int(cstats["t4_remote_reads"]) > 0, cstats
+            assert int(cstats["t4_mem_hits"]) > 0, cstats
+            assert int(cstats["tantivy_zero_unpack_opens"]) >= 2, cstats
+        else:
+            print("  [NOTE] Segment manifest did not expose _stats/text_index.* yet (skipping live Tantivy assertion)")
+
+        print("[PASS] LIVE MILVUS 3.0 E2E VERIFICATION SUCCEEDED!")
+    finally:
+        try:
+            rest_post(ep, "/v2/vectordb/snapshots/drop", {"collectionName": col, "snapshotName": snap_name}, tok)
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
