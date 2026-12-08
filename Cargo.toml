@@ -53,7 +53,7 @@ vortex-compressor = { git = "https://github.com/zilliztech/vortex", rev = "059fe
 
 # Tantivy (aligned with Milvus 3.0 tantivy-binding V7)
 tantivy = { git = "https://github.com/zilliztech/tantivy.git", rev = "e52ef79b91149dddbd38d889f7a7a2ef7269cf38" }
-jieba-rs = "0.7"
+jieba-rs = "0.11"
 regex = "1"
 
 # Object storage, manifest & async runtime
