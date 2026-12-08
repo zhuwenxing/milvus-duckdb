@@ -2,6 +2,7 @@
 
 ARG RUST_IMAGE=rust:1.94-bookworm
 ARG DUCKDB_VERSION=v2.0.1
+ARG EXT_VERSION=v0.1.0
 ARG KNOWHERE_REV=b045acd9f3b2f3cbe8a6aca9b3e0246f4291b747
 
 # ---------------------------------------------------------------------------
@@ -149,6 +150,7 @@ COPY . .
 FROM base AS test
 
 ARG DUCKDB_VERSION
+ARG EXT_VERSION=v0.1.0
 ARG BUILD_PROFILE=debug
 
 RUN --mount=type=cache,id=milvus-duckdb-cargo-registry,target=/usr/local/cargo/registry \
@@ -177,7 +179,7 @@ RUN --mount=type=cache,id=milvus-duckdb-cargo-registry,target=/usr/local/cargo/r
       -o /out/milvus.duckdb_extension \
       -p linux_amd64 \
       -dv "${DUCKDB_VERSION}" \
-      -ev v0.1.0 \
+      -ev "${EXT_VERSION}" \
       --abi-type C_STRUCT_UNSTABLE; \
     duckdb -unsigned -c "LOAD '/out/milvus.duckdb_extension'; SELECT milvus_version();"; \
     cargo run -p milvus-reader-core --example gen_demo_segment -- /tmp/demo_seg; \
@@ -244,7 +246,38 @@ RUN set -eux; \
       --s3-secret-key "${S3_SECRET_KEY}"
 
 # ---------------------------------------------------------------------------
-# Stage: export — extract milvus.duckdb_extension + knowhere/ runtime libs
+# Stage: runtime — minimal non-root production image for milvus-sql Flight SQL
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libaio1 \
+    libatomic1 \
+    libgfortran5 \
+    libgomp1 \
+    libssl3 \
+    libstdc++6 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin milvus \
+    && mkdir -p /var/cache/milvus-sql /opt/milvus \
+    && chown -R milvus:milvus /var/cache/milvus-sql /opt/milvus
+
+COPY --from=test /out/milvus-sql /usr/local/bin/milvus-sql
+COPY --from=test /out/knowhere /usr/local/bin/knowhere
+COPY --from=test /out/milvus.duckdb_extension /opt/milvus/milvus.duckdb_extension
+
+ENV MILVUS_DUCKDB_CACHE_DIR=/var/cache/milvus-sql \
+    LD_LIBRARY_PATH=/usr/local/bin/knowhere
+
+USER milvus
+RUN /usr/local/bin/milvus-sql --help && /usr/local/bin/milvus-sql -c "SHOW ANALYZERS;"
+EXPOSE 50051
+ENTRYPOINT ["/usr/local/bin/milvus-sql"]
+CMD ["serve", "--listen", "0.0.0.0:50051"]
+
+# ---------------------------------------------------------------------------
+# Stage: export — extract milvus.duckdb_extension + milvus-sql + knowhere/
 # ---------------------------------------------------------------------------
 FROM scratch AS export
 COPY --from=test /out/milvus.duckdb_extension /milvus.duckdb_extension

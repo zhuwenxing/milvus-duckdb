@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  validate:
+    name: Validate SemVer & Cargo.toml Alignment
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate tag matches Cargo.toml workspace version
+        id: meta
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [[ ! "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Tag '${TAG}' does not match SemVer format vX.Y.Z[-prerelease]."
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          CARGO_VER="$(python3 -c '
+          import re
+          src = open("Cargo.toml", encoding="utf-8").read()
+          m = re.search(r"\[workspace\.package\]\nversion\s*=\s*\"([^\"]+)\"", src)
+          print(m.group(1) if m else "")
+          ')"
+          if [[ "${VERSION}" != "${CARGO_VER}" ]]; then
+            echo "::error::Version mismatch: tag=${TAG} (${VERSION}) != Cargo.toml (${CARGO_VER})"
+            exit 1
+          fi
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRE="true"
+          else
+            IS_PRE="false"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "Validated release ${TAG} (prerelease=${IS_PRE})."
+
+  release-artifacts:
+    name: Build, Test & Export Release Binaries (linux-amd64)
+    needs: [validate]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build release extension & milvus-sql (includes full test gate)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: export
+          build-args: |
+            BUILD_PROFILE=release
+            EXT_VERSION=${{ needs.validate.outputs.tag }}
+          outputs: type=local,dest=./dist
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Package tarball & SHA256SUMS
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.validate.outputs.tag }}"
+          STAGE="milvus-duckdb-${TAG}-linux-amd64"
+          mkdir -p "release/${STAGE}"
+          cp -a dist/milvus.duckdb_extension "release/${STAGE}/"
+          cp -a dist/milvus-sql "release/${STAGE}/"
+          cp -a dist/knowhere "release/${STAGE}/"
+          cp LICENSE README.md CHANGELOG.md "release/${STAGE}/"
+
+          mkdir -p artifacts
+          tar -C release -czf "artifacts/${STAGE}.tar.gz" "${STAGE}"
+          cp dist/milvus.duckdb_extension "artifacts/milvus-${TAG}-linux-amd64.duckdb_extension"
+          (cd artifacts && sha256sum * > SHA256SUMS.txt)
+          cat artifacts/SHA256SUMS.txt
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-amd64
+          path: artifacts/
+
+  publish-container:
+    name: Build & Push milvus-sql Flight SQL Container Image (GHCR)
+    needs: [validate, release-artifacts]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: docker_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/milvus-sql
+          tags: |
+            type=raw,value=${{ needs.validate.outputs.tag }}
+            type=raw,value=latest,enable=${{ needs.validate.outputs.is_prerelease == 'false' }}
+
+      - name: Build and push runtime container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          push: true
+          tags: ${{ steps.docker_meta.outputs.tags }}
+          labels: ${{ steps.docker_meta.outputs.labels }}
+          build-args: |
+            BUILD_PROFILE=release
+            EXT_VERSION=${{ needs.validate.outputs.tag }}
+          cache-from: type=gha
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [validate, release-artifacts, publish-container]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-linux-amd64
+          path: artifacts/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate.outputs.tag }}
+          name: "milvus-duckdb ${{ needs.validate.outputs.tag }}"
+          prerelease: ${{ needs.validate.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            artifacts/*

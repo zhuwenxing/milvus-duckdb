@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_live_e2e:
+        description: "Run live E2E verification against a Milvus 3.0 cluster (requires repo secrets)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Hygiene, DCO & Docs Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify DCO Signed-off-by on PR commits
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          MISSING=0
+          for sha in $(git rev-list "${BASE}..${HEAD}"); do
+            if ! git log -1 --format=%B "$sha" | grep -qE '^Signed-off-by: .+ <.+@.+>$'; then
+              echo "::error::Commit $sha is missing a DCO Signed-off-by trailer (use 'git commit -s')."
+              MISSING=1
+            fi
+          done
+          exit "$MISSING"
+
+      - name: Check shell script syntax
+        run: bash -n scripts/release.sh
+
+      - name: Verify local Markdown links in README & docs
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          roots = ["README.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md"]
+          for dirpath, _, files in os.walk("docs"):
+              for f in files:
+                  if f.endswith(".md"):
+                      roots.append(os.path.join(dirpath, f))
+          link_re = re.compile(r'\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)')
+          errors = []
+          for md in roots:
+              with open(md, encoding="utf-8") as fh:
+                  text = fh.read()
+              base = os.path.dirname(md) or "."
+              for m in link_re.finditer(text):
+                  target = m.group(1).strip()
+                  if target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  if target.startswith("../../security/"):
+                      continue
+                  resolved = os.path.normpath(os.path.join(base, target))
+                  if not os.path.exists(resolved):
+                      errors.append(f"{md}: broken link -> {target} (resolved: {resolved})")
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified relative Markdown links across {len(roots)} documents.")
+          PY
+
+  build-and-test:
+    name: Build & Test (Rust + Flight SQL + DuckDB 2.0.1 + milvus-sql E2E)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and execute test stage
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: test
+          push: false
+          load: false
+          build-args: |
+            BUILD_PROFILE=debug
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test production runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime
+          load: true
+          tags: milvus-sql:ci-smoke
+          build-args: |
+            BUILD_PROFILE=debug
+          cache-from: type=gha
+
+      - name: Verify runtime container entrypoint
+        run: |
+          docker run --rm milvus-sql:ci-smoke --help
+          docker run --rm milvus-sql:ci-smoke -c "SHOW ANALYZERS;"
+
+  live-milvus-e2e:
+    name: Live Milvus 3.0 E2E (Manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_live_e2e == true
+    needs: [build-and-test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Run verify-live against Milvus 3.0 cluster
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: verify-live
+          push: false
+          load: false
+          build-args: |
+            MILVUS_ENDPOINT=${{ secrets.MILVUS_ENDPOINT }}
+            MILVUS_TOKEN=${{ secrets.MILVUS_TOKEN }}
+            S3_ENDPOINT=${{ secrets.S3_ENDPOINT }}
+            S3_BUCKET=${{ secrets.S3_BUCKET }}
+            S3_ACCESS_KEY=${{ secrets.S3_ACCESS_KEY }}
+            S3_SECRET_KEY=${{ secrets.S3_SECRET_KEY }}
+            CACHE_BUST=${{ github.run_id }}
+          cache-from: type=gha

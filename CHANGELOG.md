@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to **`milvus-duckdb`** are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+- Production documentation suite ([`docs/architecture.md`](docs/architecture.md), [`docs/sql-reference.md`](docs/sql-reference.md), [`docs/analyzers.md`](docs/analyzers.md), [`docs/caching-and-tuning.md`](docs/caching-and-tuning.md), [`docs/deployment.md`](docs/deployment.md), [`docs/release-process.md`](docs/release-process.md)).
+- GitHub Actions CI/CD workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`), Dependabot configuration, issue/PR templates, and `scripts/release.sh`.
+- Minimal non-root `runtime` Docker stage (`milvus-sql` Arrow Flight SQL 58 server + `milvus.duckdb_extension` + bundled Knowhere libraries).
+
+## [0.1.0] - 2026-12-08
+
+### Added
+- **Milvus 3.0 StorageV3 Core (`milvus-reader-core`, `milvus-vortex-layout`)**:
+  - Zero-copy Arrow 58 reader over Vortex v2 (`milvus.v2_zoned_row_group` ZoneMap pruning + compressed random `take`) and Parquet 58 mixed column groups.
+  - Two-Phase Late Materialization, inline & external Vortex TEXT LOB decoding, schema evolution `default_value`, full Milvus 3.0 type coverage, and `_delta/` + L0 `0x00fffabc` tombstone visibility (`delete_ts > insert_ts`).
+  - Live Milvus 3.0 REST v2 Snapshot acquisition with RAII GC-protection leases (`create -> pin -> describe -> unpin -> drop`).
+- **In-Process Knowhere Vector Search (`milvus-knowhere`)**:
+  - Native C ABI v1 bindings across all 5 Milvus vector dtypes (`FP32`, `INT8`, `BIN1`, `FP16`, `BF16`) and `HNSW`, `IVF_*`, `SCANN`, `FLAT`, `BIN_*`, `DISKANN` indexes with LSB-first bitset pre-filtering and SIMD/BLAS fallback.
+- **In-Process Tantivy V7 Full-Text, Scalar Pushdown & Custom Analyzers (`milvus-tantivy`)**:
+  - Zero-unpack `MVSIDXV3` (`PackedV3Directory`), BM25 / Phrase / Fuzzy search, scalar `INVERTED`/`NGRAM` pushdown, and Hybrid Knowhere + Tantivy RRF fusion.
+  - Milvus 3.0-compatible built-in (`standard`, `chinese`/Jieba, `english`, `whitespace`, `raw`) and custom analyzer pipelines (`jieba` inline/file dicts, `ngram`, `regex`, `char_group`, stop words, 18 Snowball stemmers, synonyms, regex replace, length filters) with automatic Snapshot schema `analyzer_params` inheritance.
+- **Two-Tier Caching Stack**:
+  - L2 `spiraldb/t4 0.3.2` RAM + local disk/NVMe CLOCK cache on `object_store 0.13` + L1 bounded byte LRU for Knowhere and Tantivy handles + observability SQL functions.
+- **Dual SQL Frontends**:
+  - **DuckDB `v2.0.1` Extension (`milvus-duckdb-ext`)**: C Extension API v2 `ArrowImporter`, `claim_batch` parallel scans, filter/projection pushdown, `CALL milvus_create_analyzer(...)`, and full vector/text/hybrid table functions.
+  - **Native FDAP SQL Engine & Arrow Flight SQL 58 Server (`milvus-sql`)**: Apache DataFusion 53 engine with native DDL (`CREATE ANALYZER`, `CREATE EXTERNAL TABLE ... STORED AS MILVUS`), automatic AST index pushdown (`vector_distance`, `text_match`/`bm25_score`, `rrf_score`), interactive CLI/REPL, and Arrow Flight SQL 58 gRPC server.
