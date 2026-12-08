@@ -87,6 +87,7 @@ struct TextSearchBindData {
     query_text: String,
     top_k: usize,
     mode: TextSearchMode,
+    analyzer: Option<String>,
     filter: Option<FilterExpr>,
     apply_deletes: bool,
     pk_column: Option<String>,
@@ -137,6 +138,7 @@ impl TableFunctionCallbacks for TextSearchFunction {
         let pk_column = optional_string(&arguments, 10, "pk_column")?;
         let ts_column = optional_string(&arguments, 11, "ts_column")?;
         let storage_opts = extract_storage_options(&arguments, 12)?;
+        let analyzer = optional_string(&arguments, 17, "analyzer")?;
 
         let (segments, resolved_pk) =
             open_target_segments(path, manifest_ver, pk_column, storage_opts)?;
@@ -167,6 +169,7 @@ impl TableFunctionCallbacks for TextSearchFunction {
             query_text,
             top_k,
             mode,
+            analyzer,
             filter,
             apply_deletes,
             pk_column: resolved_pk,
@@ -225,6 +228,7 @@ impl TableFunctionCallbacks for TextSearchFunction {
             query_text: bind_data.query_text.clone(),
             top_k: bind_data.top_k,
             mode: bind_data.mode,
+            analyzer: bind_data.analyzer.clone(),
             filter: bind_data.filter.clone(),
             apply_deletes: bind_data.apply_deletes,
             pk_column: bind_data.pk_column.clone(),
@@ -268,6 +272,7 @@ struct HybridSearchBindData {
     metric_type: Option<String>,
     search_params_json: Option<String>,
     text_mode: TextSearchMode,
+    analyzer: Option<String>,
     filter: Option<FilterExpr>,
     apply_deletes: bool,
     pk_column: Option<String>,
@@ -330,6 +335,7 @@ impl TableFunctionCallbacks for HybridSearchFunction {
         let ts_column = optional_string(&arguments, 16, "ts_column")?;
         let use_index = optional_bool(&arguments, 17, "use_index", true)?;
         let storage_opts = extract_storage_options(&arguments, 18)?;
+        let analyzer = optional_string(&arguments, 23, "analyzer")?;
 
         let (segments, resolved_pk) =
             open_target_segments(path, manifest_ver, pk_column, storage_opts)?;
@@ -370,6 +376,7 @@ impl TableFunctionCallbacks for HybridSearchFunction {
             metric_type,
             search_params_json,
             text_mode,
+            analyzer,
             filter,
             apply_deletes,
             pk_column: resolved_pk,
@@ -436,6 +443,7 @@ impl TableFunctionCallbacks for HybridSearchFunction {
             metric_type: bind_data.metric_type.clone(),
             search_params_json: bind_data.search_params_json.clone(),
             text_mode: bind_data.text_mode,
+            analyzer: bind_data.analyzer.clone(),
             filter: bind_data.filter.clone(),
             apply_deletes: bind_data.apply_deletes,
             pk_column: bind_data.pk_column.clone(),
@@ -589,12 +597,16 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                 FunctionParameter::with_default::<bool>("s3_allow_http", false)
                     .kind(FunctionParameterKind::Named),
             )
+            .param(
+                FunctionParameter::with_default::<String>("analyzer", String::new())
+                    .kind(FunctionParameterKind::Named),
+            )
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .add_category("milvus")
                     .add_example(
                         "in-process Tantivy BM25 full-text search",
-                        "SELECT id, _score, _index_used FROM milvus_text_search('/path/to/snapshot.json', 'body', 'milvus vortex', top_k := 5)",
+                        "SELECT id, _score, _index_used FROM milvus_text_search('/path/to/snapshot.json', 'body', 'milvus vortex', top_k := 5, analyzer := 'chinese')",
                     )
                     .description(
                         "Execute in-process Milvus V7 Tantivy full-text search (BM25, Phrase, Fuzzy) against StorageV3 _stats/text_index or _index artifacts.",
@@ -686,12 +698,16 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                 FunctionParameter::with_default::<bool>("s3_allow_http", false)
                     .kind(FunctionParameterKind::Named),
             )
+            .param(
+                FunctionParameter::with_default::<String>("analyzer", String::new())
+                    .kind(FunctionParameterKind::Named),
+            )
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .add_category("milvus")
                     .add_example(
                         "in-process Hybrid Knowhere ANN + Tantivy BM25 with RRF",
-                        "SELECT id, _rrf_score, _vector_distance, _bm25_score, _index_used FROM milvus_hybrid_search('/path/to/snapshot.json', 'embedding', [1.0, 2.0, ...], 'body', 'milvus vortex', top_k := 5)",
+                        "SELECT id, _rrf_score, _vector_distance, _bm25_score, _index_used FROM milvus_hybrid_search('/path/to/snapshot.json', 'embedding', [1.0, 2.0, ...], 'body', 'milvus vortex', top_k := 5, analyzer := 'chinese')",
                     )
                     .description(
                         "Execute in-process Hybrid Search fusing Knowhere ANN vector search and Tantivy BM25 full-text search via Reciprocal Rank Fusion (RRF).",

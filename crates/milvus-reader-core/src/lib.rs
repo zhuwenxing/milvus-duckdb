@@ -57,6 +57,11 @@ pub use manifest::{
     TantivyArtifactLocation,
 };
 #[cfg(feature = "tantivy")]
+pub use milvus_tantivy::{
+    AnalyzedToken, AnalyzerInfo, analyze_text, drop_custom_analyzer, get_default_analyzer,
+    list_analyzers, register_custom_analyzer, set_default_analyzer,
+};
+#[cfg(feature = "tantivy")]
 pub use text_search::{
     LocalTextHit, LocalTextSearchRequest, TantivySearchStats, clear_tantivy_index_cache,
     reset_tantivy_search_stats, search_segments_text, search_segments_text_hits,

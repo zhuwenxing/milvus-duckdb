@@ -418,6 +418,9 @@ pub struct LocalTextSearchRequest {
     pub query_text: String,
     pub top_k: usize,
     pub mode: TextSearchMode,
+    /// Optional explicit analyzer name (built-in or registered custom) or Milvus `analyzer_params`
+    /// JSON. When `None`, inherits `analyzer_params` from the Milvus collection schema.
+    pub analyzer: Option<String>,
     pub filter: Option<FilterExpr>,
     pub apply_deletes: bool,
     pub pk_column: Option<String>,
@@ -487,11 +490,20 @@ pub async fn search_segments_text_hits(
         let excluded_owned = surviving
             .as_ref()
             .map(|rows| build_exclusion_bitset(seg.total_rows() as usize, rows));
-        let hits = idx.search_text(
+        let schema_analyzer = seg
+            .logical_field(&req.text_column)
+            .and_then(|f| f.analyzer_params.as_deref());
+        let effective_analyzer = req
+            .analyzer
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(schema_analyzer);
+        let hits = idx.search_text_with_analyzer(
             &req.query_text,
             req.mode,
             excluded_owned.as_deref(),
             req.top_k,
+            effective_analyzer,
         )?;
         TANTIVY_TEXT_SEARCHES.fetch_add(1, Ordering::Relaxed);
 
@@ -559,6 +571,7 @@ pub struct LocalHybridSearchRequest {
     pub metric_type: Option<String>,
     pub search_params_json: Option<String>,
     pub text_mode: TextSearchMode,
+    pub analyzer: Option<String>,
     pub filter: Option<FilterExpr>,
     pub apply_deletes: bool,
     pub pk_column: Option<String>,
@@ -620,6 +633,7 @@ pub async fn search_segments_hybrid(
         query_text: req.query_text.clone(),
         top_k: candidate_k,
         mode: req.text_mode,
+        analyzer: req.analyzer.clone(),
         filter: req.filter.clone(),
         apply_deletes: req.apply_deletes,
         pk_column: req.pk_column.clone(),

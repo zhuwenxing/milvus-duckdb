@@ -19,6 +19,7 @@ pub fn register(extension: &Extension) -> Result<()> {
     functions::search::register(extension)?;
     functions::vector_search::register(extension)?;
     functions::text_search::register(extension)?;
+    functions::analyzer::register(extension)?;
     Ok(())
 }
 

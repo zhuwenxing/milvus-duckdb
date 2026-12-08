@@ -154,6 +154,8 @@ pub struct MilvusField {
     pub element_type: Option<MilvusDataType>,
     pub external_field: Option<String>,
     pub default_value: Option<MilvusDefaultValue>,
+    /// Optional Milvus 3.0 `analyzer_params` JSON persisted in `type_params`.
+    pub analyzer_params: Option<String>,
 }
 
 impl MilvusField {
@@ -726,6 +728,12 @@ impl ProtoFieldSchema {
             .iter()
             .find(|kv| kv.key == "dim")
             .and_then(|kv| kv.value.parse::<usize>().ok());
+        let analyzer_params = self
+            .type_params
+            .iter()
+            .find(|kv| kv.key == "analyzer_params")
+            .map(|kv| kv.value.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         let default_value = self.default_value.and_then(|dv| {
             if let Some(v) = dv.bool_data {
@@ -758,6 +766,7 @@ impl ProtoFieldSchema {
             element_type,
             external_field: self.external_field.filter(|s| !s.is_empty()),
             default_value,
+            analyzer_params,
         }))
     }
 }

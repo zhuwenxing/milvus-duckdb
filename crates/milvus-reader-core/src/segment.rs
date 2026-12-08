@@ -1132,6 +1132,7 @@ mod tests {
                     element_type: None,
                     external_field: None,
                     default_value: None,
+                    analyzer_params: None,
                 },
                 MilvusField {
                     field_id: 101,
@@ -1144,6 +1145,7 @@ mod tests {
                     element_type: None,
                     external_field: None,
                     default_value: None,
+                    analyzer_params: None,
                 },
                 MilvusField {
                     field_id: 102,
@@ -1156,6 +1158,7 @@ mod tests {
                     element_type: None,
                     external_field: None,
                     default_value: None,
+                    analyzer_params: None,
                 },
                 MilvusField {
                     field_id: 103,
@@ -1168,6 +1171,7 @@ mod tests {
                     element_type: None,
                     external_field: None,
                     default_value: None,
+                    analyzer_params: None,
                 },
                 MilvusField {
                     field_id: 104,
@@ -1180,6 +1184,7 @@ mod tests {
                     element_type: None,
                     external_field: None,
                     default_value: None,
+                    analyzer_params: None,
                 },
                 MilvusField {
                     field_id: 105,
@@ -1192,6 +1197,7 @@ mod tests {
                     element_type: None,
                     external_field: None,
                     default_value: None,
+                    analyzer_params: None,
                 },
                 MilvusField {
                     field_id: 106,
@@ -1204,6 +1210,7 @@ mod tests {
                     element_type: None,
                     external_field: None,
                     default_value: Some(MilvusDefaultValue::String("v3_default".into())),
+                    analyzer_params: None,
                 },
             ],
         };

@@ -1,0 +1,33 @@
+[package]
+name = "milvus-sql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native FDAP SQL engine (Apache DataFusion 53 + Arrow Flight SQL 58) for Milvus 3.0 StorageV3, Knowhere ANN, and Tantivy BM25"
+
+[dependencies]
+milvus-reader-core = { workspace = true, features = ["knowhere", "tantivy", "t4-cache"] }
+milvus-knowhere = { workspace = true }
+milvus-tantivy = { workspace = true }
+
+arrow = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+arrow-flight = { workspace = true }
+datafusion = { workspace = true }
+tonic = { workspace = true }
+prost = { workspace = true }
+
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures = { workspace = true }
+half = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+
+[[bin]]
+name = "milvus-sql"
+path = "src/bin/milvus-sql.rs"

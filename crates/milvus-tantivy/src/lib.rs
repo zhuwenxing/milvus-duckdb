@@ -26,7 +26,12 @@ use tantivy::tokenizer::{LowerCaser, NgramTokenizer, SimpleTokenizer, TextAnalyz
 use tantivy::{DocId, Index, IndexReader, ReloadPolicy, Score, SegmentOrdinal, SegmentReader, TantivyDocument, Term};
 use thiserror::Error;
 
+pub mod analyzer;
 pub mod packed_dir;
+pub use analyzer::{
+    AnalyzedToken, AnalyzerInfo, analyze_text, build_analyzer_from_spec, drop_custom_analyzer,
+    get_default_analyzer, list_analyzers, register_custom_analyzer, set_default_analyzer,
+};
 pub use packed_dir::{PackedRangeReader, PackedV3Directory};
 
 pub const INDEX_NULL_OFFSET_FILE: &str = "index_null_offset";
@@ -150,21 +155,30 @@ impl MilvusTantivyIndex {
         &self.null_offsets
     }
 
-    /// Tokenize a text query using this field's registered tokenizer (falling back to
-    /// lowercase SimpleTokenizer).
-    fn tokenize(&self, text: &str) -> Vec<(usize, Term)> {
-        let mut tokenizer = self.index.tokenizer_for_field(self.field).unwrap_or_else(|_| {
-            TextAnalyzer::builder(SimpleTokenizer::default())
-                .filter(LowerCaser)
-                .build()
-        });
+    /// Tokenize a text query using an explicit Milvus analyzer spec (or registered custom
+    /// analyzer name), falling back to the process default analyzer or the field's tokenizer.
+    fn tokenize(&self, text: &str, analyzer_spec: Option<&str>) -> Result<Vec<(usize, Term)>> {
+        let mut tokenizer = match analyzer_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => build_analyzer_from_spec(spec)?,
+            None => {
+                if let Some(def) = get_default_analyzer() {
+                    build_analyzer_from_spec(&def)?
+                } else {
+                    self.index.tokenizer_for_field(self.field).unwrap_or_else(|_| {
+                        TextAnalyzer::builder(SimpleTokenizer::default())
+                            .filter(LowerCaser)
+                            .build()
+                    })
+                }
+            }
+        };
         let mut stream = tokenizer.token_stream(text);
         let mut terms = Vec::new();
         while stream.advance() {
             let tok = stream.token();
             terms.push((tok.position, Term::from_field_text(self.field, &tok.text)));
         }
-        terms
+        Ok(terms)
     }
 
     /// Execute full-text BM25 / Phrase / Fuzzy search, excluding any logical row whose
@@ -178,12 +192,25 @@ impl MilvusTantivyIndex {
         excluded_bitset: Option<&[u8]>,
         top_k: usize,
     ) -> Result<Vec<(u64, f32)>> {
+        self.search_text_with_analyzer(query_text, mode, excluded_bitset, top_k, None)
+    }
+
+    /// Execute full-text BM25 / Phrase / Fuzzy search using an explicit analyzer spec
+    /// (Milvus `analyzer_params` JSON, registered custom analyzer name, or built-in name).
+    pub fn search_text_with_analyzer(
+        &self,
+        query_text: &str,
+        mode: TextSearchMode,
+        excluded_bitset: Option<&[u8]>,
+        top_k: usize,
+        analyzer_spec: Option<&str>,
+    ) -> Result<Vec<(u64, f32)>> {
         if top_k == 0 {
             return Err(TantivyIndexError::InvalidArgument(
                 "top_k must be > 0".into(),
             ));
         }
-        let terms_with_pos = self.tokenize(query_text);
+        let terms_with_pos = self.tokenize(query_text, analyzer_spec)?;
         if terms_with_pos.is_empty() {
             return Ok(Vec::new());
         }
@@ -286,7 +313,7 @@ impl MilvusTantivyIndex {
     /// Execute an `NGRAM` substring candidate query (conjunction of all n-grams extracted
     /// from `needle`).
     pub fn ngram_candidates(&self, needle: &str) -> Result<Vec<u64>> {
-        let terms_with_pos = self.tokenize(needle);
+        let terms_with_pos = self.tokenize(needle, None)?;
         if terms_with_pos.is_empty() {
             return Ok(Vec::new());
         }

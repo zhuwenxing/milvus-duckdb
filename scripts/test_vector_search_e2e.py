@@ -20,7 +20,18 @@ def run_duckdb_json(ext_path: str, sql: str):
             f"DuckDB failed (rc={res.returncode}):\nSQL: {sql}\nSTDERR:\n{res.stderr}\nSTDOUT:\n{res.stdout}"
         )
     out = res.stdout.strip()
-    return json.loads(out) if out else []
+    if not out:
+        return []
+    dec = json.JSONDecoder()
+    idx = 0
+    last = []
+    while idx < len(out):
+        while idx < len(out) and out[idx].isspace():
+            idx += 1
+        if idx >= len(out):
+            break
+        last, idx = dec.raw_decode(out, idx)
+    return last
 
 
 def qvec(base_id: float, dim: int = 16, scale: float = 1.0) -> str:
@@ -204,6 +215,40 @@ def main():
         f"[PASS] All Knowhere (FP32/INT8/BIN1/FP16/BF16) + Tantivy (BM25/Phrase/Fuzzy/INVERTED) "
         f"+ Hybrid RRF E2E assertions succeeded!\n  vec_stats:  {payload['vec_stats']}\n  text_stats: {payload['text_stats']}"
     )
+
+    # 3. SQL-native Analyzer DDL & Custom Analyzer verification in DuckDB 2.0.1
+    analyzer_sql = f"""
+    CALL milvus_create_analyzer(
+      'cn_domain',
+      tokenizer := 'jieba',
+      mode := 'exact',
+      hmm := true,
+      dict := ['_default_', '向量数据库', '混合检索'],
+      filters := ['cnalphanumonly', 'lowercase'],
+      synonyms := ['milvus => milvusdb']
+    );
+    CALL milvus_create_analyzer(
+      'en_syn',
+      tokenizer := 'standard',
+      filters := ['lowercase'],
+      synonyms := ['vortexdb => vortex']
+    );
+    SELECT json_object(
+      'analyzers', (SELECT list(struct_pack(name := name, kind := kind)) FROM milvus_analyzers()),
+      'cn_tokens', (SELECT list(token) FROM milvus_analyze('Milvus 向量数据库支持混合检索！', analyzer := 'cn_domain')),
+      'scalar_toks', milvus_tokenize('Milvus 向量数据库', 'cn_domain'),
+      'syn_search', (SELECT list(struct_pack(id := id, score := round(_score, 4))) FROM milvus_text_search('{snap_meta}', 'body', 'vortexdb hybrid', top_k := 3, analyzer := 'en_syn'))
+    ) AS out;
+    """
+    a_rows = run_duckdb_json(ext_path, analyzer_sql)
+    a_raw = a_rows[-1]["out"]
+    a_payload = a_raw if isinstance(a_raw, dict) else json.loads(a_raw)
+    a_names = {r["name"] for r in a_payload["analyzers"]}
+    assert {"standard", "chinese", "english", "cn_domain", "en_syn"}.issubset(a_names), a_names
+    assert "milvusdb" in a_payload["cn_tokens"] and "向量数据库" in a_payload["cn_tokens"], a_payload["cn_tokens"]
+    assert "milvusdb" in a_payload["scalar_toks"] and "向量数据库" in a_payload["scalar_toks"], a_payload["scalar_toks"]
+    assert len(a_payload["syn_search"]) > 0 and a_payload["syn_search"][0]["id"] == 12, a_payload["syn_search"]
+    print(f"[PASS] DuckDB SQL-native Analyzer DDL & custom synonym BM25 verified: cn_tokens={a_payload['cn_tokens']}")
 
 
 if __name__ == "__main__":

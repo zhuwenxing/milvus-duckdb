@@ -1,3 +1,4 @@
+pub(crate) mod analyzer;
 pub(crate) mod live_scan;
 pub(crate) mod manifest_info;
 pub(crate) mod scan;

@@ -157,14 +157,18 @@ RUN --mount=type=cache,id=milvus-duckdb-cargo-registry,target=/usr/local/cargo/r
     set -eux; \
     cargo test --workspace --no-fail-fast; \
     if [ "${BUILD_PROFILE}" = "release" ]; then \
-      cargo build --release -p milvus-duckdb-ext; \
+      cargo build --release -p milvus-duckdb-ext -p milvus-sql; \
       LIB_PATH="target/release/libmilvus.so"; \
+      SQL_BIN="target/release/milvus-sql"; \
     else \
-      cargo build -p milvus-duckdb-ext; \
+      cargo build -p milvus-duckdb-ext -p milvus-sql; \
       LIB_PATH="target/debug/libmilvus.so"; \
+      SQL_BIN="target/debug/milvus-sql"; \
     fi; \
     mkdir -p /out/knowhere; \
     cp -a /opt/knowhere/lib/. /out/knowhere/; \
+    cp "${SQL_BIN}" /out/milvus-sql; \
+    patchelf --set-rpath '$ORIGIN/knowhere:/opt/knowhere/lib' /out/milvus-sql; \
     cp "${LIB_PATH}" /tmp/libmilvus_patched.so; \
     patchelf --set-rpath '$ORIGIN/knowhere:/opt/knowhere/lib' /tmp/libmilvus_patched.so; \
     python3 scripts/append_extension_metadata.py \
@@ -197,7 +201,25 @@ RUN --mount=type=cache,id=milvus-duckdb-cargo-registry,target=/usr/local/cargo/r
     "; \
     python3 scripts/test_live_scan_e2e.py /out/milvus.duckdb_extension /tmp/demo_snap/snapshots/100/metadata/1.json; \
     cargo run -p milvus-reader-core --example gen_indexed_snapshot -- /tmp/demo_indexed_snap; \
-    python3 scripts/test_vector_search_e2e.py /out/milvus.duckdb_extension /tmp/demo_indexed_snap
+    python3 scripts/test_vector_search_e2e.py /out/milvus.duckdb_extension /tmp/demo_indexed_snap; \
+    /out/milvus-sql -c " \
+      CREATE ANALYZER cn_domain (TOKENIZER = 'jieba', DICT = ['_default_', '向量数据库'], FILTERS = ['cnalphanumonly', 'lowercase'], SYNONYMS = ['milvus => milvusdb']); \
+      CREATE ANALYZER en_syn (TOKENIZER = 'standard', FILTERS = ['lowercase'], SYNONYMS = ['vortexdb => vortex']); \
+      SHOW ANALYZERS; \
+      ANALYZE TEXT 'Milvus 向量数据库' USING cn_domain; \
+      CREATE EXTERNAL TABLE docs STORED AS MILVUS LOCATION '/tmp/demo_indexed_snap/snapshots/200/metadata/1.json'; \
+      SELECT category, COUNT(*) AS cnt FROM docs WHERE category = 'even' GROUP BY category; \
+      SELECT id, category, vector_distance(embedding, [10.0, 10.05, 10.1, 10.15, 10.2, 10.25, 10.3, 10.35, 10.4, 10.45, 10.5, 10.55, 10.6, 10.65, 10.7, 10.75]) AS dist \
+        FROM docs WHERE category = 'even' ORDER BY dist ASC LIMIT 3; \
+      SELECT id, title, bm25_score(body, 'vortexdb hybrid', 'en_syn') AS score \
+        FROM docs WHERE text_match(body, 'vortexdb hybrid', 'en_syn') ORDER BY score DESC LIMIT 3; \
+      SELECT id, category, rrf_score( \
+          vector_distance(embedding, [10.0, 10.05, 10.1, 10.15, 10.2, 10.25, 10.3, 10.35, 10.4, 10.45, 10.5, 10.55, 10.6, 10.65, 10.7, 10.75]), \
+          bm25_score(body, 'milvus vortex hybrid'), 60.0 \
+        ) AS score \
+        FROM docs WHERE category = 'even' ORDER BY score DESC LIMIT 3; \
+      SELECT milvus_index_stats(), milvus_text_index_stats(); \
+    "
 
 # ---------------------------------------------------------------------------
 # Stage: verify-live — run DuckDB 2.0.1 live E2E against a real Milvus 3.0 cluster
@@ -226,4 +248,5 @@ RUN set -eux; \
 # ---------------------------------------------------------------------------
 FROM scratch AS export
 COPY --from=test /out/milvus.duckdb_extension /milvus.duckdb_extension
+COPY --from=test /out/milvus-sql /milvus-sql
 COPY --from=test /out/knowhere /knowhere

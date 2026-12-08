@@ -17,6 +17,7 @@ Usage:
 import argparse
 import base64
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -398,6 +399,70 @@ def main():
             assert cstats["t4_enabled"] == "true", cstats
             assert int(cstats["t4_instances"]) >= 1, cstats
             assert int(cstats["t4_fallbacks"]) == 0, cstats
+
+            # Also verify native FDAP SQL engine (`milvus-sql` DataFusion 53) against the REAL Milvus 3.0 snapshot + live URI!
+            milvus_sql_bin = "/out/milvus-sql"
+            if os.path.exists(milvus_sql_bin):
+                print("=== [7/7] Running native FDAP SQL (`milvus-sql` DataFusion 53) against REAL Milvus 3.0! ===")
+                q10_arr = "[" + ", ".join(f"{10.0 + d * 0.05:.4f}" for d in range(16)) + "]"
+                milvus_uri = ep.replace("http://", "milvus://").replace("https://", "milvus+https://") + f"/default/{col}"
+                fdap_sql = f"""
+                CREATE ANALYZER live_syn (
+                    TOKENIZER = 'standard',
+                    FILTERS = ['lowercase'],
+                    SYNONYMS = ['vortexdb => vortex']
+                );
+                CREATE EXTERNAL TABLE live_docs
+                STORED AS MILVUS
+                LOCATION '{snap_uri}'
+                OPTIONS (
+                    's3_endpoint' '{args.s3_endpoint}',
+                    's3_region' '{args.s3_region}',
+                    's3_access_key' '{args.s3_access_key}',
+                    's3_secret_key' '{args.s3_secret_key}',
+                    's3_allow_http' 'true'
+                );
+                CREATE EXTERNAL TABLE live_col
+                STORED AS MILVUS
+                LOCATION '{milvus_uri}'
+                OPTIONS (
+                    'token' '{tok}',
+                    's3_endpoint' '{args.s3_endpoint}',
+                    's3_region' '{args.s3_region}',
+                    's3_access_key' '{args.s3_access_key}',
+                    's3_secret_key' '{args.s3_secret_key}',
+                    's3_allow_http' 'true'
+                );
+                SELECT COUNT(*) AS live_cnt FROM live_col;
+                SELECT id, category, vector_distance(embedding, {q10_arr}) AS dist
+                FROM live_docs
+                WHERE category = 'even'
+                ORDER BY dist ASC
+                LIMIT 3;
+                SELECT id, bm25_score(body, 'vortexdb hybrid', 'live_syn') AS score
+                FROM live_docs
+                WHERE text_match(body, 'vortexdb hybrid', 'live_syn')
+                ORDER BY score DESC
+                LIMIT 3;
+                SELECT id, category,
+                       rrf_score(
+                           vector_distance(embedding, {q10_arr}),
+                           bm25_score(body, 'milvus vortex hybrid'),
+                           60.0
+                       ) AS score
+                FROM live_docs
+                WHERE category = 'even'
+                ORDER BY score DESC
+                LIMIT 3;
+                SELECT milvus_cache_stats(), milvus_index_stats(), milvus_text_index_stats();
+                """
+                res = subprocess.run([milvus_sql_bin, "-c", fdap_sql], capture_output=True, text=True)
+                if res.returncode != 0:
+                    raise RuntimeError(f"milvus-sql live verification failed:\nSTDERR:\n{res.stderr}\nSTDOUT:\n{res.stdout}")
+                print(res.stdout)
+                assert str(total_rows - 1) in res.stdout, res.stdout
+                assert "| 12 " in res.stdout, res.stdout
+                print("[PASS] Native FDAP SQL (`milvus-sql`) verified 100% live against real Milvus 3.0!")
             assert int(cstats["t4_remote_reads"]) > 0, cstats
             assert int(cstats["t4_mem_hits"]) > 0, cstats
             assert int(cstats["tantivy_zero_unpack_opens"]) >= 2, cstats

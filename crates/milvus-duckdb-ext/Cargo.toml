@@ -22,4 +22,5 @@ libduckdb-sys = "~1.20001.0"
 milvus-knowhere.workspace = true
 milvus-tantivy.workspace = true
 milvus-reader-core.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
