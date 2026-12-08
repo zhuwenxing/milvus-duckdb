@@ -233,6 +233,7 @@ ARG S3_ENDPOINT
 ARG S3_BUCKET
 ARG S3_ACCESS_KEY=minioadmin
 ARG S3_SECRET_KEY=minioadmin
+ARG ETCD_ENDPOINTS=""
 ARG CACHE_BUST=1
 RUN set -eux; \
     echo "Live verification run ${CACHE_BUST} against ${MILVUS_ENDPOINT} / ${S3_ENDPOINT}/${S3_BUCKET}"; \
@@ -243,7 +244,8 @@ RUN set -eux; \
       --s3-endpoint "${S3_ENDPOINT}" \
       --s3-bucket "${S3_BUCKET}" \
       --s3-access-key "${S3_ACCESS_KEY}" \
-      --s3-secret-key "${S3_SECRET_KEY}"
+      --s3-secret-key "${S3_SECRET_KEY}" \
+      --etcd-endpoints "${ETCD_ENDPOINTS}"
 
 # ---------------------------------------------------------------------------
 # Stage: runtime — minimal non-root production image for milvus-sql Flight SQL

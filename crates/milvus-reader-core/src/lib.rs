@@ -7,6 +7,7 @@
 
 pub mod catalog;
 pub mod error;
+pub mod etcd_meta;
 pub mod expr;
 pub mod format;
 pub mod index_artifact;
@@ -33,6 +34,7 @@ pub use catalog::{
     SnapshotOcfResolver,
 };
 pub use error::{Error, Result};
+pub use etcd_meta::{EtcdMetaConfig, EtcdMetaResolver};
 pub use expr::{CmpOp, FilterExpr, LiteralValue};
 pub use index_artifact::{
     DecodedMemoryIndexArtifact, INDEX_FILE_SLICE_META, MILVUS_BINLOG_MAGIC, NullableRowMap,

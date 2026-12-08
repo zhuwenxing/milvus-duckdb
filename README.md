@@ -93,15 +93,18 @@ flowchart TB
 
 ### Option A — Native FDAP SQL (`milvus-sql` CLI & Flight SQL Server)
 
-#### 1. Direct `bucket` + `rootPath` Storage Reading (Zero Snapshot — Recommended for Lakehouse Reads)
+#### 1. Direct `bucket` + `rootPath` Storage Reading (Zero Proxy, Zero Snapshot — Recommended)
 
-Point directly at your Milvus 3.0 object-storage `bucket` + `rootPath` (`minio.rootPath`, e.g. `s3://my-bucket/files`). `milvus-sql` automatically discovers collections, latest committed `_metadata/manifest-<ver>.avro` segments, L0 delete logs, and (when `MILVUS_ENDPOINT` is supplied) filters out pre-compaction `Dropped` segments awaiting GC via read-only `DescribeSegments` — **without ever creating a Snapshot**:
+Point directly at your Milvus 3.0 object-storage `bucket` + `rootPath` (`minio.rootPath`, e.g. `s3://my-bucket/files`). Choose your metadata mode:
+- **Birdwatcher-Protocol Direct `etcd` + Storage (Zero Milvus Proxy, Zero Snapshot, Full Indexes)**: Pass `ETCD_ENDPOINTS` (`http://etcd:2379`). Reads Milvus 3.0's `db-info`, `collection-info`, `fields`, `datacoord-meta/s/` (`manifest_path`), `datacoord-meta/deltalog/`, and `field-index`/`segment-index` directly from etcd v3 — delivering exact logical schemas, active-only segments (zero S3 `ListObjects`, zero pre-compaction duplicates), L0 tombstones, and **full Knowhere HNSW/IVF/DISKANN + Tantivy `INVERTED`/BM25 index acceleration** without ever touching Milvus Proxy!
+- **Pure S3/MinIO Only (Zero Proxy & Zero etcd)**: Omit both `ETCD_ENDPOINTS` and `MILVUS_ENDPOINT` to scan `{rootPath}/insert_log/` directly.
+- **Optional Proxy Metadata Assist**: Or pass `MILVUS_ENDPOINT` for read-only `DescribeCollection` + `DescribeSegments` filtering (still zero Snapshot).
 
 ```sql
--- Mount the entire Milvus 3.0 storage root directly as schema `lake` (ZERO Snapshot!)
+-- Mount the entire Milvus 3.0 storage root via etcd + S3 (ZERO Milvus Proxy, ZERO Snapshot!)
 ATTACH STORAGE 's3://my-bucket/files' AS lake (
-    MILVUS_ENDPOINT = 'http://milvus-host:19530', -- optional: logical schema + exact active-segment filtering
-    TOKEN           = 'root:Milvus',
+    ETCD_ENDPOINTS  = 'http://etcd:2379',        -- Birdwatcher protocol (auto-discovers etcd.rootPath!)
+    -- ETCD_ROOT_PATH = 'by-dev',                -- optional override
     S3_ENDPOINT     = 'http://minio:9000',
     S3_ACCESS_KEY   = 'minioadmin',
     S3_SECRET_KEY   = 'minioadmin',
@@ -190,11 +193,10 @@ DELETE FROM prod.articles WHERE id = 1;
 ```sql
 LOAD './dist/milvus.duckdb_extension';
 
--- 1. Discover collections directly under Milvus bucket + rootPath (ZERO Snapshot!)
+-- 1. Discover collections directly under Milvus bucket + rootPath (ZERO Proxy, ZERO Snapshot!)
 SELECT * FROM milvus_storage_collections(
     's3://my-bucket/files',
-    milvus_endpoint := 'http://milvus-host:19530',
-    token := 'root:Milvus',
+    etcd_endpoints := 'http://etcd:2379',        -- Birdwatcher protocol (or omit for pure S3-only)
     s3_endpoint := 'http://minio:9000',
     s3_access_key := 'minioadmin',
     s3_secret_key := 'minioadmin',
@@ -206,8 +208,7 @@ SELECT category, COUNT(*) AS cnt
 FROM milvus_storage_scan(
     's3://my-bucket/files',
     collection := 'articles',
-    milvus_endpoint := 'http://milvus-host:19530',
-    token := 'root:Milvus',
+    etcd_endpoints := 'http://etcd:2379',
     s3_endpoint := 'http://minio:9000',
     s3_access_key := 'minioadmin',
     s3_secret_key := 'minioadmin',

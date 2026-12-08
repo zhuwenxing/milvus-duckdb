@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::catalog::{CatalogResolver, CollectionSnapshot, SegmentSplit, SnapshotOcfResolver};
 use crate::error::{Error, Result};
+use crate::etcd_meta::{EtcdMetaConfig, EtcdMetaResolver};
 use crate::io::{StorageClient, StorageOptions, split_object_store_uri_at_bucket};
 use crate::manifest::StorageV3Manifest;
 use crate::rest_client::{MilvusRestClient, MilvusRestConfig};
@@ -116,6 +117,20 @@ impl StorageRootResolver {
         opts: &StorageOptions,
         milvus_meta: Option<&MilvusRestConfig>,
     ) -> Result<Vec<DiscoveredCollection>> {
+        Self::list_collections_with_etcd(root_uri, opts, None, milvus_meta).await
+    }
+
+    /// Discover all StorageV3 collections under `root_uri`, optionally using direct
+    /// Birdwatcher-protocol Milvus etcd metadata (**zero Milvus Proxy, zero Snapshot**).
+    pub async fn list_collections_with_etcd(
+        root_uri: &str,
+        opts: &StorageOptions,
+        etcd_meta: Option<&EtcdMetaConfig>,
+        milvus_meta: Option<&MilvusRestConfig>,
+    ) -> Result<Vec<DiscoveredCollection>> {
+        if let Some(etcd_cfg) = etcd_meta {
+            return EtcdMetaResolver::list_collections(etcd_cfg).await;
+        }
         let (client, root_path, embedded_col_id) = parse_storage_root_uri(root_uri, opts)?;
         let scanned = scan_storage_root(&client, &root_path, embedded_col_id).await?;
         let meta_by_id = load_optional_milvus_metadata(milvus_meta).await;
@@ -184,7 +199,33 @@ impl StorageRootResolver {
         opts: &StorageOptions,
         milvus_meta: Option<&MilvusRestConfig>,
     ) -> Result<(StorageClient, CollectionSnapshot)> {
+        Self::resolve_collection_with_etcd(root_uri, target, opts, None, milvus_meta).await
+    }
+
+    /// Resolve a specific collection from `root_uri`, optionally using direct
+    /// Birdwatcher-protocol Milvus etcd metadata (**zero Milvus Proxy, zero Snapshot,
+    /// full Knowhere & Tantivy index metadata**).
+    pub async fn resolve_collection_with_etcd(
+        root_uri: &str,
+        target: StorageCollectionTarget,
+        opts: &StorageOptions,
+        etcd_meta: Option<&EtcdMetaConfig>,
+        milvus_meta: Option<&MilvusRestConfig>,
+    ) -> Result<(StorageClient, CollectionSnapshot)> {
         let (client, root_path, embedded_col_id) = parse_storage_root_uri(root_uri, opts)?;
+        if let Some(etcd_cfg) = etcd_meta {
+            let effective_target = match (target, embedded_col_id) {
+                (StorageCollectionTarget::Auto, Some(id)) => StorageCollectionTarget::ById(id),
+                (other, _) => other,
+            };
+            return EtcdMetaResolver::resolve_collection(
+                etcd_cfg,
+                client,
+                &root_path,
+                effective_target,
+            )
+            .await;
+        }
         let meta_by_id = load_optional_milvus_metadata(milvus_meta).await;
 
         let filter_col_id = match (&target, embedded_col_id) {

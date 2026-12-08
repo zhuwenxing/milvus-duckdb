@@ -494,15 +494,17 @@ impl MilvusSqlEngine {
         options: HashMap<String, String>,
     ) -> DfResult<Vec<RecordBatch>> {
         let cfg = MilvusTableConfig::from_location_and_options(uri, &options)?;
+        let etcd_meta = cfg.etcd_meta_config()?;
         let milvus_meta = cfg.milvus_endpoint.as_ref().map(|ep| {
             MilvusRestConfig::new(ep)
                 .with_db(&cfg.db_name)
                 .with_token(cfg.token.clone())
         });
 
-        let discovered = StorageRootResolver::list_collections(
+        let discovered = StorageRootResolver::list_collections_with_etcd(
             uri,
             &cfg.storage_options,
+            etcd_meta.as_ref(),
             milvus_meta.as_ref(),
         )
         .await
@@ -532,15 +534,19 @@ impl MilvusSqlEngine {
             .unwrap_or(false);
 
         for item in &discovered {
-            // When connected to Milvus metadata, skip orphaned dropped collections awaiting GC
+            // When connected to Milvus/etcd metadata, skip orphaned dropped collections awaiting GC
             // unless explicitly requested via `include_dropped = true`.
-            if milvus_meta.is_some() && !include_dropped && item.schema_source != "milvus_metadata" {
+            if (milvus_meta.is_some() || etcd_meta.is_some())
+                && !include_dropped
+                && !matches!(item.schema_source, "milvus_metadata" | "etcd_metadata")
+            {
                 continue;
             }
-            let (client, snapshot) = match StorageRootResolver::resolve_collection(
+            let (client, snapshot) = match StorageRootResolver::resolve_collection_with_etcd(
                 uri,
                 StorageCollectionTarget::ById(item.collection_id),
                 &cfg.storage_options,
+                etcd_meta.as_ref(),
                 milvus_meta.as_ref(),
             )
             .await

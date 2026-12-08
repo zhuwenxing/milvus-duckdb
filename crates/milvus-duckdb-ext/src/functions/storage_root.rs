@@ -25,7 +25,8 @@ use duckdb_neo::table_function::{
 };
 use duckdb_neo::{DuckDBType, Error, Result};
 use milvus_reader_core::{
-    DiscoveredCollection, MilvusRestConfig, StorageCollectionTarget, StorageRootResolver,
+    DiscoveredCollection, EtcdMetaConfig, MilvusRestConfig, StorageCollectionTarget,
+    StorageRootResolver,
 };
 
 use crate::arrow_bridge::set_column_size;
@@ -70,7 +71,21 @@ impl TableFunctionCallbacks for StorageCollectionsFunction {
             optional_string(&arguments, 2, "db_name")?.unwrap_or_else(|| "default".into());
         let token = optional_string(&arguments, 3, "token")?;
         let storage_opts = extract_storage_options(&arguments, 4)?;
+        let etcd_endpoints = optional_string(&arguments, 9, "etcd_endpoints")?;
+        let etcd_root_path = optional_string(&arguments, 10, "etcd_root_path")?;
+        let etcd_username = optional_string(&arguments, 11, "etcd_username")?;
+        let etcd_password = optional_string(&arguments, 12, "etcd_password")?;
 
+        let etcd_meta = match etcd_endpoints {
+            Some(eps) => Some(
+                EtcdMetaConfig::from_csv(&eps)
+                    .map_err(|e| Error::api_error(e.to_string()))?
+                    .with_root_path(etcd_root_path)
+                    .with_db(&db_name)
+                    .with_auth(etcd_username, etcd_password),
+            ),
+            None => None,
+        };
         let milvus_meta = milvus_endpoint.map(|ep| {
             MilvusRestConfig::new(ep)
                 .with_db(db_name)
@@ -78,8 +93,13 @@ impl TableFunctionCallbacks for StorageCollectionsFunction {
         });
 
         let rows = block_on(async move {
-            StorageRootResolver::list_collections(&root_uri, &storage_opts, milvus_meta.as_ref())
-                .await
+            StorageRootResolver::list_collections_with_etcd(
+                &root_uri,
+                &storage_opts,
+                etcd_meta.as_ref(),
+                milvus_meta.as_ref(),
+            )
+            .await
         })?;
 
         bind_handle.set_cardinality(rows.len(), true)?;
@@ -215,6 +235,10 @@ impl TableFunctionCallbacks for StorageScanFunction {
         let pk_column = optional_string(&arguments, 8, "pk_column")?;
         let ts_column = optional_string(&arguments, 9, "ts_column")?;
         let storage_opts = extract_storage_options(&arguments, 10)?;
+        let etcd_endpoints = optional_string(&arguments, 15, "etcd_endpoints")?;
+        let etcd_root_path = optional_string(&arguments, 16, "etcd_root_path")?;
+        let etcd_username = optional_string(&arguments, 17, "etcd_username")?;
+        let etcd_password = optional_string(&arguments, 18, "etcd_password")?;
 
         let target = if collection_id > 0 {
             StorageCollectionTarget::ById(collection_id)
@@ -223,6 +247,16 @@ impl TableFunctionCallbacks for StorageScanFunction {
         } else {
             StorageCollectionTarget::Auto
         };
+        let etcd_meta = match etcd_endpoints {
+            Some(eps) => Some(
+                EtcdMetaConfig::from_csv(&eps)
+                    .map_err(|e| Error::api_error(e.to_string()))?
+                    .with_root_path(etcd_root_path)
+                    .with_db(&db_name)
+                    .with_auth(etcd_username, etcd_password),
+            ),
+            None => None,
+        };
         let milvus_meta = milvus_endpoint.map(|ep| {
             MilvusRestConfig::new(ep)
                 .with_db(db_name)
@@ -230,10 +264,11 @@ impl TableFunctionCallbacks for StorageScanFunction {
         });
 
         let (client, snapshot) = block_on(async move {
-            StorageRootResolver::resolve_collection(
+            StorageRootResolver::resolve_collection_with_etcd(
                 &root_uri,
                 target,
                 &storage_opts,
+                etcd_meta.as_ref(),
                 milvus_meta.as_ref(),
             )
             .await
@@ -342,6 +377,22 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                     .kind(FunctionParameterKind::Named),
             ),
     )
+    .param(
+        FunctionParameter::with_default::<String>("etcd_endpoints", String::new())
+            .kind(FunctionParameterKind::Named),
+    )
+    .param(
+        FunctionParameter::with_default::<String>("etcd_root_path", String::new())
+            .kind(FunctionParameterKind::Named),
+    )
+    .param(
+        FunctionParameter::with_default::<String>("etcd_username", String::new())
+            .kind(FunctionParameterKind::Named),
+    )
+    .param(
+        FunctionParameter::with_default::<String>("etcd_password", String::new())
+            .kind(FunctionParameterKind::Named),
+    )
     .documentation(
         FunctionDocumentationBuilder::new()
             .add_category("milvus")
@@ -396,6 +447,22 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
                 FunctionParameter::with_default::<String>("ts_column", String::new())
                     .kind(FunctionParameterKind::Named),
             ),
+    )
+    .param(
+        FunctionParameter::with_default::<String>("etcd_endpoints", String::new())
+            .kind(FunctionParameterKind::Named),
+    )
+    .param(
+        FunctionParameter::with_default::<String>("etcd_root_path", String::new())
+            .kind(FunctionParameterKind::Named),
+    )
+    .param(
+        FunctionParameter::with_default::<String>("etcd_username", String::new())
+            .kind(FunctionParameterKind::Named),
+    )
+    .param(
+        FunctionParameter::with_default::<String>("etcd_password", String::new())
+            .kind(FunctionParameterKind::Named),
     )
     .documentation(
         FunctionDocumentationBuilder::new()

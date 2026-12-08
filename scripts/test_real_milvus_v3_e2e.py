@@ -96,6 +96,7 @@ def main():
     p.add_argument("--s3-region", default="us-east-1")
     p.add_argument("--s3-access-key", default="minioadmin")
     p.add_argument("--s3-secret-key", default="minioadmin")
+    p.add_argument("--etcd-endpoints", default="")
     p.add_argument("--collection", default="duckdb_v3_live_e2e")
     args = p.parse_args()
 
@@ -546,7 +547,11 @@ def main():
                     """,
                 )
                 print("  DuckDB milvus_storage_collections:", ddb_storage_cols)
-                matched_cols = [c for c in ddb_storage_cols if c["collection_name"] == col]
+                matched_cols = [
+                    c
+                    for c in ddb_storage_cols
+                    if c["collection_name"] == col and c["schema_source"] == "milvus_metadata"
+                ]
                 assert len(matched_cols) == 1 and int(matched_cols[0]["segment_count"]) >= 1, ddb_storage_cols
 
                 ddb_storage_cnt = run_duckdb_json(
@@ -597,6 +602,74 @@ def main():
                 assert str(total_rows - 1) in st_res.stdout, st_res.stdout
                 assert "| 12 " in st_res.stdout, st_res.stdout
                 print("[PASS] Direct bucket + rootPath Storage Read verified 100% live (DuckDB + milvus-sql, ZERO Snapshot)!")
+
+                # [10/10] Birdwatcher-protocol Direct etcd + MinIO S3 (ZERO Milvus Proxy, ZERO Snapshot, WITH Knowhere HNSW + Tantivy!)
+                if args.etcd_endpoints.strip():
+                    print("=== [10/10] Verifying Birdwatcher-Protocol Direct etcd + S3 Read (ZERO Proxy, ZERO Snapshot!) ===")
+                    etcd_ep = args.etcd_endpoints.strip()
+                    ddb_etcd_cols = run_duckdb_json(
+                        args.ext,
+                        f"""
+                        SELECT * FROM milvus_storage_collections(
+                            '{root_uri}',
+                            etcd_endpoints := '{etcd_ep}',
+                            {s3_named}
+                        );
+                        """,
+                    )
+                    print("  DuckDB milvus_storage_collections (etcd):", ddb_etcd_cols)
+                    etcd_matched = [c for c in ddb_etcd_cols if c["collection_name"] == col]
+                    assert len(etcd_matched) == 1 and etcd_matched[0]["schema_source"] == "etcd_metadata", ddb_etcd_cols
+
+                    ddb_etcd_cnt = run_duckdb_json(
+                        args.ext,
+                        f"""
+                        SELECT count(*) AS cnt,
+                               sum(CASE WHEN id = 10 THEN 1 ELSE 0 END) AS deleted_cnt
+                        FROM milvus_storage_scan(
+                            '{root_uri}',
+                            collection := '{col}',
+                            etcd_endpoints := '{etcd_ep}',
+                            {s3_named}
+                        );
+                        """,
+                    )
+                    print("  DuckDB milvus_storage_scan (etcd):", ddb_etcd_cnt)
+                    assert int(ddb_etcd_cnt[0]["cnt"]) == total_rows - 1, ddb_etcd_cnt
+                    assert int(ddb_etcd_cnt[0]["deleted_cnt"]) == 0, ddb_etcd_cnt
+
+                    # milvus-sql ATTACH STORAGE using ONLY etcd + S3 (NO MILVUS_ENDPOINT!) -> verifies Knowhere HNSW indexed search too!
+                    etcd_sql = f"""
+                    ATTACH STORAGE '{root_uri}' AS etcd_lake (
+                        ETCD_ENDPOINTS = '{etcd_ep}',
+                        S3_ENDPOINT = '{args.s3_endpoint}',
+                        S3_REGION = '{args.s3_region}',
+                        S3_ACCESS_KEY = '{args.s3_access_key}',
+                        S3_SECRET_KEY = '{args.s3_secret_key}',
+                        S3_ALLOW_HTTP = true
+                    );
+                    SELECT COUNT(*) AS etcd_cnt FROM etcd_lake.{col};
+                    SELECT id, category, vector_distance(embedding, {q10_arr}) AS dist
+                    FROM etcd_lake.{col}
+                    WHERE category = 'even'
+                    ORDER BY dist ASC
+                    LIMIT 3;
+                    SELECT id, bm25_score(body, 'milvus vortex hybrid') AS score
+                    FROM etcd_lake.{col}
+                    WHERE text_match(body, 'milvus vortex hybrid')
+                    ORDER BY score DESC
+                    LIMIT 3;
+                    SELECT milvus_index_stats(), milvus_text_index_stats();
+                    """
+                    et_res = subprocess.run([milvus_sql_bin, "-c", etcd_sql], capture_output=True, text=True)
+                    if et_res.returncode != 0:
+                        raise RuntimeError(f"milvus-sql etcd ATTACH STORAGE failed:\nSTDERR:\n{et_res.stderr}\nSTDOUT:\n{et_res.stdout}")
+                    print(et_res.stdout)
+                    assert str(total_rows - 1) in et_res.stdout, et_res.stdout
+                    assert "| 12 " in et_res.stdout, et_res.stdout
+                    assert '"indexed_searches":1' in et_res.stdout or '"indexed_searches":2' in et_res.stdout, et_res.stdout
+                    assert '"bruteforce_fallbacks":0' in et_res.stdout, et_res.stdout
+                    print("[PASS] Birdwatcher-Protocol Direct etcd + S3 Read verified 100% live (ZERO Proxy, ZERO Snapshot, Knowhere HNSW + Tantivy BM25 indexed)!")
             assert int(cstats["t4_remote_reads"]) > 0, cstats
             assert int(cstats["t4_mem_hits"]) > 0, cstats
             assert int(cstats["tantivy_zero_unpack_opens"]) >= 2, cstats

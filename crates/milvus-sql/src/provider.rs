@@ -24,10 +24,10 @@ use datafusion::physical_plan::{
 };
 use futures::{StreamExt, stream};
 use milvus_reader_core::{
-    CmpOp, FilterExpr, LiteralValue, LiveMilvusConfig, LiveMilvusResolver, MilvusRestConfig,
-    SegmentScanOptions, SnapshotLease, SnapshotOcfResolver, StorageClient, StorageCollectionTarget,
-    StorageOptions, StorageRootResolver, StorageV3Manifest, TwoPhaseSegmentReader,
-    is_insert_log_collection_uri,
+    CmpOp, EtcdMetaConfig, FilterExpr, LiteralValue, LiveMilvusConfig, LiveMilvusResolver,
+    MilvusRestConfig, SegmentScanOptions, SnapshotLease, SnapshotOcfResolver, StorageClient,
+    StorageCollectionTarget, StorageOptions, StorageRootResolver, StorageV3Manifest,
+    TwoPhaseSegmentReader, is_insert_log_collection_uri,
 };
 
 /// Connection & table options for `CREATE EXTERNAL TABLE ... STORED AS MILVUS`.
@@ -49,11 +49,30 @@ pub struct MilvusTableConfig {
     /// Optional Milvus REST v2 endpoint used ONLY for lightweight schema/ID metadata lookup
     /// when reading directly from `s3://bucket/rootPath` (never creates a Snapshot).
     pub milvus_endpoint: Option<String>,
+    /// Optional Birdwatcher-protocol etcd v3 endpoints (comma-separated, e.g. `http://etcd:2379`)
+    /// for 100% Proxy-free direct StorageV3 + Knowhere/Tantivy index reads.
+    pub etcd_endpoints: Option<String>,
+    /// Optional Milvus `etcd.rootPath` (auto-discovered from etcd if omitted).
+    pub etcd_root_path: Option<String>,
+    pub etcd_username: Option<String>,
+    pub etcd_password: Option<String>,
     pub db_name: String,
     pub storage_options: StorageOptions,
 }
 
 impl MilvusTableConfig {
+    pub fn etcd_meta_config(&self) -> DfResult<Option<EtcdMetaConfig>> {
+        let Some(ref eps) = self.etcd_endpoints else {
+            return Ok(None);
+        };
+        let cfg = EtcdMetaConfig::from_csv(eps)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .with_root_path(self.etcd_root_path.clone())
+            .with_db(&self.db_name)
+            .with_auth(self.etcd_username.clone(), self.etcd_password.clone());
+        Ok(Some(cfg))
+    }
+
     pub fn from_location_and_options(
         location: impl Into<String>,
         options: &HashMap<String, String>,
@@ -96,6 +115,10 @@ impl MilvusTableConfig {
             collection_id: get("collection_id").and_then(|s| s.parse::<i64>().ok()),
             collection_name: get("collection").or_else(|| get("collection_name")),
             milvus_endpoint: get("milvus_endpoint"),
+            etcd_endpoints: get("etcd_endpoints").or_else(|| get("etcd_endpoint")),
+            etcd_root_path: get("etcd_root_path"),
+            etcd_username: get("etcd_username"),
+            etcd_password: get("etcd_password"),
             db_name: get("db_name").unwrap_or_else(|| "default".into()),
             storage_options,
         })
@@ -194,9 +217,10 @@ impl MilvusTableProvider {
         }
 
         // Direct Milvus Storage Root (`s3://<bucket>/<rootPath>` with collection_id/collection,
-        // OR `.../insert_log/<collection_id>`) — ZERO Snapshot required!
+        // `etcd_endpoints`, OR `.../insert_log/<collection_id>`) — ZERO Snapshot required!
         if cfg.collection_id.is_some()
             || cfg.collection_name.is_some()
+            || cfg.etcd_endpoints.is_some()
             || is_insert_log_collection_uri(&location)
         {
             let target = if let Some(cid) = cfg.collection_id {
@@ -206,15 +230,17 @@ impl MilvusTableProvider {
             } else {
                 StorageCollectionTarget::Auto
             };
+            let etcd_meta = cfg.etcd_meta_config()?;
             let milvus_meta = cfg.milvus_endpoint.as_ref().map(|ep| {
                 MilvusRestConfig::new(ep)
                     .with_db(&cfg.db_name)
                     .with_token(cfg.token.clone())
             });
-            let (client, snapshot) = StorageRootResolver::resolve_collection(
+            let (client, snapshot) = StorageRootResolver::resolve_collection_with_etcd(
                 &location,
                 target,
                 &cfg.storage_options,
+                etcd_meta.as_ref(),
                 milvus_meta.as_ref(),
             )
             .await
@@ -253,15 +279,17 @@ impl MilvusTableProvider {
             });
         }
 
+        let etcd_meta = cfg.etcd_meta_config()?;
         let milvus_meta = cfg.milvus_endpoint.as_ref().map(|ep| {
             MilvusRestConfig::new(ep)
                 .with_db(&cfg.db_name)
                 .with_token(cfg.token.clone())
         });
-        let (root_client, snapshot) = StorageRootResolver::resolve_collection(
+        let (root_client, snapshot) = StorageRootResolver::resolve_collection_with_etcd(
             &location,
             StorageCollectionTarget::Auto,
             &cfg.storage_options,
+            etcd_meta.as_ref(),
             milvus_meta.as_ref(),
         )
         .await

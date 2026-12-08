@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Birdwatcher-Protocol Direct `etcd` + Object-Storage Reading (Zero Milvus Proxy, Zero Snapshot, Full Indexes)**:
+  - `EtcdMetaResolver` (`crates/milvus-reader-core/src/etcd_meta.rs`) connecting read-only to etcd v3 HTTP/JSON (`/v3/kv/range` + optional `/v3/auth/authenticate`) with automatic `etcd.rootPath` discovery and pure-Rust `prost` decoding of Milvus 3.0 `DatabaseInfo`, `CollectionInfo`, `FieldSchema`, `SegmentInfo` (`manifest_path`), separated `datacoord-meta/deltalog` `FieldBinlog`, `FieldIndex`, and `SegmentIndex` across all 3 `IndexStorePathVersion` layouts (`v0` `index_files/`, `v1` `index_v1/`, `v2` `_index/`).
+  - Exposed via `ETCD_ENDPOINTS` / `ETCD_ROOT_PATH` / `ETCD_USERNAME` / `ETCD_PASSWORD` in `milvus-sql` (`ATTACH STORAGE`, `CREATE EXTERNAL TABLE`) and DuckDB (`milvus_storage_collections`, `milvus_storage_scan`), verified live with Knowhere HNSW + Tantivy `INVERTED`/BM25 index acceleration and zero Proxy traffic.
 - **Direct Milvus 3.0 `bucket` + `rootPath` Storage Reading (Zero Snapshot Required)**:
   - `StorageRootResolver` (`crates/milvus-reader-core/src/storage_root.rs`) discovering StorageV3 collections, highest-version `_metadata/manifest-<ver>.avro` segments, and L0 deltalogs directly under `s3://<bucket>/<rootPath>` or `.../insert_log/<collection_id>`.
   - Read-only Milvus REST v2 `POST /v2/vectordb/segments/describe` (`MilvusRestClient::describe_segments`) integration that automatically excludes pre-compaction `Dropped` (`state = 6`) segments awaiting Milvus GC without creating any Snapshot.

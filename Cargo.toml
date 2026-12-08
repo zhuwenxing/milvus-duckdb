@@ -62,6 +62,7 @@ t4 = { version = "0.3.2", default-features = false }
 apache-avro = "0.17"
 async-stream = "0.3"
 async-trait = "0.1"
+base64 = "0.22"
 bytes = "1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
