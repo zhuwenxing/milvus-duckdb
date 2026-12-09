@@ -36,7 +36,7 @@ duckdb-loadable-macros = { version = "~1.20001.0", features = ["neo"] }
 
 # Arrow & Parquet 58 (aligned with milvus-storage main)
 arrow = "58.0.0"
-arrow-array = { version = "58.0.0", features = ["ffi"] }
+arrow-array = { version = "60.2.0", features = ["ffi"] }
 arrow-schema = "58.0.0"
 arrow-flight = { version = "58.0.0", features = ["flight-sql"] }
 parquet = { version = "58.0.0", features = ["arrow", "async", "object_store"] }
