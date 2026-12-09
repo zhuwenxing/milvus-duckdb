@@ -48,6 +48,9 @@ All variables apply identically to both `milvus-sql` and `milvus.duckdb_extensio
 | `MILVUS_DUCKDB_T4_SHARED` | `false` (`0`) | Set to `1` to enable `t4` multi-process shared cache across worker processes. |
 | `MILVUS_DUCKDB_T4_PERSIST` | `false` (`0`) | Set to `1` to enable `t4` CRC32C persistence log so cached disk blocks survive restarts. |
 | `MILVUS_DUCKDB_L1_VECTOR_MB` | `512` | L1 LRU byte cap (MiB) for deserialized Knowhere vector indexes in RAM. |
+| `MILVUS_DUCKDB_L1_COLD_IVF_MB` | `256` | L1 LRU byte cap (MiB) for lightweight 2-RTT Cold IVF headers (centroids + cluster byte-offset tables). |
+| `MILVUS_DUCKDB_COLD_IVF` | `true` (`1`) | Enable 2-RTT object-storage Range-Read fast path for FP32 `IVF_FLAT` and `IVF_SQ8` indexes (`0` forces full Knowhere load). |
+| `MILVUS_DUCKDB_COLD_IVF_NPROBE` | adaptive (`ceil(sqrt(nlist))`, max `32`) | Optional global `nprobe` override for 2-RTT Cold IVF queries when `search_params` does not specify `nprobe`. |
 | `MILVUS_DUCKDB_L1_TANTIVY_MB` | `256` | L1 LRU byte cap (MiB) for open Tantivy V7 index handles in RAM. |
 | `MILVUS_DUCKDB_CACHE_DIR` | `/tmp/milvus-duckdb-index-cache` | Base directory for DiskANN staged local index files and default `t4` cache dir. |
 | `KNOWHERE_DIR` / `KNOWHERE_LIB_DIR` | `/opt/knowhere` | Build-time path to bundled Knowhere C ABI libraries (`libknowhere_c.so`, `libknowhere.so`). |
@@ -78,6 +81,7 @@ SELECT milvus_pruning_stats();
 | `milvus_cache_stats()` | `t4_fallbacks` | Must be `0` — non-zero indicates disk cache directory permission or disk-full errors |
 | `milvus_cache_stats()` | `l1_vec_evictions` / `l1_tantivy_evictions` | Frequent evictions indicate `L1_VECTOR_MB` / `L1_TANTIVY_MB` is smaller than the active working set |
 | `milvus_index_stats()` | `indexed_searches` vs `bruteforce_fallbacks` | High `bruteforce_fallbacks` means segments lack published `_index` artifacts or `use_index := false` |
+| `milvus_index_stats()` | `cold_ivf_searches`, `cold_ivf_bytes_read`, `cold_ivf_bytes_saved` | Tracks 2-RTT Cold IVF Range-Read executions and exact object-storage bytes skipped vs full-index downloads (also exported on `/metrics` as `milvus_cold_ivf_*`) |
 | `milvus_text_index_stats()` | `zero_unpack_opens` | Counts Milvus 3.0 `MVSIDXV3` indexes opened with zero `/tmp` extraction |
 | `milvus_text_index_stats()` | `inverted_prunes` | Counts scalar `WHERE` clauses accelerated via published Tantivy `INVERTED` / `NGRAM` indexes |
 | `milvus_pruning_stats()` | `pruned_row_groups` / `evals` | Vortex `milvus.v2_zoned_row_group` ZoneMap pruning efficiency |

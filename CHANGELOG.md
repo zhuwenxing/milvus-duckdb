@@ -7,6 +7,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **2-RTT Object-Storage Cold Vector Search (`IVF_FLAT` + `IVF_SQ8` Range-Read through `spiraldb/t4`)**:
+  - `ColdIvfIndex` (`crates/milvus-reader-core/src/cold_ivf.rs`) implementing Turbopuffer-style 2-RTT lazy range-read search over Milvus 3.0 `IVF_FLAT` (`IwFl`, including Knowhere `IndexIVFFlatCosine` `with_norm` L2 norms) and `IVF_SQ8` (`IwSq`, `QT_8bit`/`QT_8bit_uniform`, `by_residual = true/false`) across single `0x00fffabc` binlogs and multi-slice `SLICE_META` objects.
+  - RTT 1 fetches only the header, coarse centroids, and `ilar` list size table into a bounded L1 RAM LRU (`MILVUS_DUCKDB_L1_COLD_IVF_MB`, default `256 MB`); RTT 2 executes parallel `Range GET`s of only the top `nprobe` inverted lists through `spiraldb/t4`, preserving exact LSB-first tombstone/pre-filter bitset and `NullableRowMap` semantics and falling back transparently to full Knowhere C ABI load for unsupported variants.
+  - Wired into `search_segments_local_hits`, `WARMUP TABLE`, `milvus_index_stats()`, and Prometheus `/metrics` (`milvus_cold_ivf_searches_total`, `milvus_cold_ivf_bytes_read_total`, `milvus_cold_ivf_bytes_saved_total`), with live Milvus 3.0 E2E proof (`[11/11]`, exact recall parity and >50% I/O reduction even on a 16-cluster index).
 - **Serverless Cold-Tier Engine Foundation (`milvus-sql` Step 1)**:
   - Declarative [`server.toml`](deploy/server.toml.example) configuration (`milvus-sql serve --config server.toml`) with automatic multi-storage mounting, startup index warmup, and CLI/env overrides.
   - Lazy, TTL-refreshing storage catalog (`LazyStorageSchemaProvider` with `LAZY = true`, `REFRESH STORAGE [<alias>]`, background metadata refresh, and idle cold-table eviction).

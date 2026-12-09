@@ -75,8 +75,14 @@ pub(crate) fn register(extension: &Extension) -> Result<()> {
         |_context, _input, mut output: Vector<'_, String>| {
             let s = milvus_reader_core::local_index_search_stats();
             let summary = format!(
-                "cache_hits={},cache_misses={},indexed_searches={},bruteforce_fallbacks={}",
-                s.cache_hits, s.cache_misses, s.indexed_searches, s.bruteforce_fallbacks
+                "cache_hits={},cache_misses={},indexed_searches={},bruteforce_fallbacks={},cold_ivf_searches={},cold_ivf_bytes_read={},cold_ivf_bytes_saved={}",
+                s.cache_hits,
+                s.cache_misses,
+                s.indexed_searches,
+                s.bruteforce_fallbacks,
+                s.cold_ivf_searches,
+                s.cold_ivf_bytes_read,
+                s.cold_ivf_bytes_saved
             );
             let mut writer = output.writer()?;
             for row in 0..writer.len() {

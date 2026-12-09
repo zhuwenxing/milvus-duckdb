@@ -705,6 +705,9 @@ impl ScalarUDFImpl for StatsJsonUdf {
                     "cache_misses": s.cache_misses,
                     "indexed_searches": s.indexed_searches,
                     "bruteforce_fallbacks": s.bruteforce_fallbacks,
+                    "cold_ivf_searches": s.cold_ivf_searches,
+                    "cold_ivf_bytes_read": s.cold_ivf_bytes_read,
+                    "cold_ivf_bytes_saved": s.cold_ivf_bytes_saved,
                 })
                 .to_string()
             }

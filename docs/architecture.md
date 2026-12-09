@@ -94,9 +94,13 @@ flowchart LR
 
 1. **Pre-filter & Tombstone Mask**:
    - Evaluates scalar `FilterExpr` (using Tantivy `INVERTED`/`NGRAM` indexes whenever available, otherwise narrow Phase 1 column scans) and tombstones (`delete_ts > insert_ts`) to construct a compact **LSB-first bitset** (`1 = filtered out`, matching Knowhere/Milvus convention).
-2. **Vector Search (`Knowhere`)**:
-   - Resolves published `_index/<buildID>/<indexVersion>/` or Snapshot OCF `index_files`, unwraps Milvus binlog headers (`0x00fffabc`), reassembles `SLICE_META` entries, maps nullable `valid_data` offsets, and executes native Knowhere search (with automatic SIMD/BLAS brute-force fallback on unindexed segments).
-   - Memory-based indexes (`HNSW`, `IVF_*`, `SCANN`, `FLAT`, `BIN_*`) are cached in the L1 bounded byte LRU; `DISKANN` indexes stage immutable local files under `MILVUS_DUCKDB_CACHE_DIR`.
+2. **Vector Search (`Knowhere` + 2-RTT Cold IVF Range-Read)**:
+   - **2-RTT Cold IVF Fast Path (`crates/milvus-reader-core/src/cold_ivf.rs`)**: For FP32 `IVF_FLAT` (`IwFl`, including Knowhere `IndexIVFFlatCosine` `with_norm` L2 norms) and `IVF_SQ8` (`IwSq`, `QT_8bit` / `QT_8bit_uniform`, `by_residual = true/false`) stored as uncompressed Milvus `0x00fffabc` binlogs or `SLICE_META` slices:
+     - **RTT 1 (Cached in L1 RAM LRU)**: Reads only the Faiss header + coarse centroids + `ilar` list size table (~0.3–1% of index size) via `Range GET`.
+     - **In-Memory Centroid Search**: Ranks all `nlist` centroids (< 0.2 ms) and picks top `nprobe` clusters (adaptive `ceil(sqrt(nlist))`, capped at 32, overridable via `search_params` or `MILVUS_DUCKDB_COLD_IVF_NPROBE`).
+     - **RTT 2 (Parallel `Range GET` via `spiraldb/t4`)**: Concurrently fetches only the `nprobe` inverted lists (`[codes | ids | optional norms]`), applies the LSB-first tombstone/pre-filter bitset + `NullableRowMap`, and ranks exact FP32/SQ8 distances — completely avoiding full-index downloads on cold queries (and transparently falling back to full Knowhere C ABI load for unsupported/encrypted/Parquet-wrapped variants).
+   - **Full Knowhere C ABI v1 Path**: Resolves published `_index/<buildID>/<indexVersion>/` or Snapshot OCF `index_files`, unwraps Milvus binlog headers (`0x00fffabc`), reassembles `SLICE_META` entries, maps nullable `valid_data` offsets, and executes native Knowhere search across `HNSW`, `IVF_*`, `SCANN`, `FLAT`, `BIN_*`, and `DISKANN` (with automatic SIMD/BLAS brute-force fallback on unindexed segments).
+   - Memory-based indexes are cached in the L1 bounded byte LRU; `DISKANN` indexes stage immutable local files under `MILVUS_DUCKDB_CACHE_DIR`.
 3. **Full-Text Search (`Tantivy V7`)**:
    - Opens Milvus 3.0 `milvus_packed_inverted_index.v3` (`MVSIDXV3`) archives directly via **`PackedV3Directory`** (zero `/tmp` extraction) backed by the L2 `t4` block cache.
    - Resolves query analyzer in strict precedence: explicit query override → Snapshot schema `field.analyzer_params` → session default analyzer → index `meta.json` tokenizer.

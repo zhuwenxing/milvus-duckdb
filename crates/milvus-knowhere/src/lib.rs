@@ -127,6 +127,14 @@ impl VectorBuffer {
         }
     }
 
+    /// Borrow the underlying FP32 row-major slice when this buffer holds `Fp32` vectors.
+    pub fn as_f32_slice(&self) -> Option<&[f32]> {
+        match self {
+            Self::Fp32 { data, .. } => Some(data.as_slice()),
+            _ => None,
+        }
+    }
+
     pub fn as_ffi(&self) -> ffi::knowhere_vectors {
         match self {
             Self::Fp32 { data, rows, dim } => ffi::knowhere_vectors {

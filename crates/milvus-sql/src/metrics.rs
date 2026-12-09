@@ -227,6 +227,21 @@ impl EngineMetrics {
             "milvus_l1_vector_cache_bytes {}\n",
             kh.cached_bytes
         ));
+        out.push_str("# TYPE milvus_cold_ivf_searches_total counter\n");
+        out.push_str(&format!(
+            "milvus_cold_ivf_searches_total {}\n",
+            kh.cold_ivf_searches
+        ));
+        out.push_str("# TYPE milvus_cold_ivf_bytes_read_total counter\n");
+        out.push_str(&format!(
+            "milvus_cold_ivf_bytes_read_total {}\n",
+            kh.cold_ivf_bytes_read
+        ));
+        out.push_str("# TYPE milvus_cold_ivf_bytes_saved_total counter\n");
+        out.push_str(&format!(
+            "milvus_cold_ivf_bytes_saved_total {}\n",
+            kh.cold_ivf_bytes_saved
+        ));
 
         // L1 Tantivy full-text & scalar INVERTED metrics
         let tv = tantivy_search_stats();

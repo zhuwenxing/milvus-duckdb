@@ -731,7 +731,8 @@ s3_allow_http = true
                         assert "milvus_sql_storage_mounts 1" in metrics_body, metrics_body
                         assert "milvus_sql_warmups_total 1" in metrics_body, metrics_body
                         assert "milvus_t4_remote_reads_total" in metrics_body, metrics_body
-                        print("  Server /metrics verified (storage_mounts=1, warmups_total=1, t4 & knowhere metrics exported)!")
+                        assert "milvus_cold_ivf_searches_total" in metrics_body, metrics_body
+                        print("  Server /metrics verified (storage_mounts=1, warmups_total=1, t4, knowhere & cold_ivf metrics exported)!")
                     finally:
                         srv.terminate()
                         try:
@@ -739,6 +740,167 @@ s3_allow_http = true
                         except Exception:
                             srv.kill()
                     print("[PASS] Direct etcd MetaStore + S3 + Serverless server.toml / LAZY / WARMUP / Prometheus verified 100% live!")
+
+                    # [11/11] Live 2-RTT Cold IVF Range-Read (IVF_FLAT + IVF_SQ8) through spiraldb/t4 (ZERO Proxy, ZERO Snapshot!)
+                    print("=== [11/11] Verifying 2-RTT Cold IVF Range-Read (IVF_FLAT L2 + IVF_SQ8 COSINE) via Direct etcd + S3! ===")
+                    ivf_col = "duckdb_v3_cold_ivf_e2e"
+                    try:
+                        try:
+                            rest_post(ep, "/v2/vectordb/collections/drop", {"collectionName": ivf_col}, tok)
+                        except Exception:
+                            pass
+                        rest_post(
+                            ep,
+                            "/v2/vectordb/collections/create",
+                            {
+                                "collectionName": ivf_col,
+                                "schema": {
+                                    "autoId": False,
+                                    "enableDynamicField": False,
+                                    "fields": [
+                                        {"fieldName": "id", "dataType": "Int64", "isPrimary": True},
+                                        {"fieldName": "cluster_id", "dataType": "Int64"},
+                                        {
+                                            "fieldName": "emb_flat",
+                                            "dataType": "FloatVector",
+                                            "elementTypeParams": {"dim": "32"},
+                                        },
+                                        {
+                                            "fieldName": "emb_sq8",
+                                            "dataType": "FloatVector",
+                                            "elementTypeParams": {"dim": "32"},
+                                        },
+                                    ],
+                                },
+                                "indexParams": [
+                                    {
+                                        "fieldName": "emb_flat",
+                                        "indexName": "idx_ivf_flat",
+                                        "metricType": "L2",
+                                        "indexType": "IVF_FLAT",
+                                        "params": {"nlist": 16},
+                                    },
+                                    {
+                                        "fieldName": "emb_sq8",
+                                        "indexName": "idx_ivf_sq8",
+                                        "metricType": "COSINE",
+                                        "indexType": "IVF_SQ8",
+                                        "params": {"nlist": 16},
+                                    },
+                                ],
+                            },
+                            tok,
+                        )
+
+                        def make_flat_vec(row_id: int):
+                            c = row_id % 16
+                            sub = (row_id // 16) * 0.01
+                            return [
+                                round((10.0 if (d // 2) == c else 0.0) + sub + d * 0.001, 5)
+                                for d in range(32)
+                            ]
+
+                        def make_sq8_vec(row_id: int):
+                            c = row_id % 16
+                            sub = (row_id // 16) * 0.004
+                            return [
+                                round((10.0 if (d // 2) == c else 0.2) + sub + d * 0.001, 5)
+                                for d in range(32)
+                            ]
+
+                        ivf_total = 1200  # >= 1024 so Milvus builds real Faiss IVF_FLAT + IVF_SQ8 files
+                        for start in range(0, ivf_total, 400):
+                            batch = [
+                                {
+                                    "id": i,
+                                    "cluster_id": i % 16,
+                                    "emb_flat": make_flat_vec(i),
+                                    "emb_sq8": make_sq8_vec(i),
+                                }
+                                for i in range(start, min(start + 400, ivf_total))
+                            ]
+                            rest_post(ep, "/v2/vectordb/entities/insert", {"collectionName": ivf_col, "data": batch}, tok)
+
+                        rest_post(ep, "/v2/vectordb/collections/flush", {"collectionName": ivf_col}, tok)
+                        for idx_name in ("idx_ivf_flat", "idx_ivf_sq8"):
+                            for attempt in range(60):
+                                desc = rest_post(
+                                    ep,
+                                    "/v2/vectordb/indexes/describe",
+                                    {"collectionName": ivf_col, "indexName": idx_name},
+                                    tok,
+                                )
+                                infos = desc.get("data") or []
+                                if (
+                                    infos
+                                    and infos[0].get("indexState") == "Finished"
+                                    and int(infos[0].get("indexedRows", 0)) >= ivf_total
+                                ):
+                                    print(f"  Index {idx_name} Finished ({infos[0].get('indexedRows')} rows)")
+                                    break
+                                time.sleep(1.5)
+                            else:
+                                raise RuntimeError(f"Index {idx_name} did not finish in time: {desc}")
+
+                        q_flat_42 = "[" + ", ".join(str(x) for x in make_flat_vec(42)) + "]"
+                        q_sq8_42 = "[" + ", ".join(str(x) for x in make_sq8_vec(42)) + "]"
+
+                        cold_ivf_sql = f"""
+                        ATTACH STORAGE '{root_uri}' AS ivf_lake (
+                            ETCD_ENDPOINTS = '{etcd_ep}',
+                            LAZY = true,
+                            S3_ENDPOINT = '{args.s3_endpoint}',
+                            S3_REGION = '{args.s3_region}',
+                            S3_ACCESS_KEY = '{args.s3_access_key}',
+                            S3_SECRET_KEY = '{args.s3_secret_key}',
+                            S3_ALLOW_HTTP = true
+                        );
+                        SELECT COUNT(*) AS ivf_cnt FROM ivf_lake.{ivf_col};
+                        SELECT id, cluster_id, vector_distance(emb_flat, {q_flat_42}) AS dist
+                        FROM ivf_lake.{ivf_col}
+                        ORDER BY dist ASC
+                        LIMIT 5;
+                        SELECT id, cluster_id, vector_distance(emb_sq8, {q_sq8_42}) AS sim
+                        FROM ivf_lake.{ivf_col}
+                        ORDER BY sim DESC
+                        LIMIT 5;
+                        SELECT milvus_index_stats() AS stats;
+                        """
+                        ivf_res = subprocess.run([milvus_sql_bin, "-c", cold_ivf_sql], capture_output=True, text=True)
+                        if ivf_res.returncode != 0:
+                            raise RuntimeError(
+                                f"milvus-sql 2-RTT Cold IVF E2E failed:\nSTDERR:\n{ivf_res.stderr}\nSTDOUT:\n{ivf_res.stdout}"
+                            )
+                        print(ivf_res.stdout)
+                        assert f"| {ivf_total} " in ivf_res.stdout, ivf_res.stdout
+                        assert "| 42 " in ivf_res.stdout, ivf_res.stdout
+                        # Extract JSON stats from output and verify 2-RTT Cold IVF executed & saved > 50% I/O!
+                        stats_json = None
+                        for line in ivf_res.stdout.splitlines():
+                            if "cold_ivf_searches" in line:
+                                s_idx = line.find("{")
+                                e_idx = line.rfind("}")
+                                if s_idx >= 0 and e_idx > s_idx:
+                                    stats_json = json.loads(line[s_idx : e_idx + 1])
+                                    break
+                        assert stats_json is not None, ivf_res.stdout
+                        print("  LIVE 2-RTT Cold IVF Stats:", json.dumps(stats_json, indent=2))
+                        assert stats_json["cold_ivf_searches"] >= 2, stats_json
+                        assert stats_json["bruteforce_fallbacks"] == 0, stats_json
+                        assert stats_json["cold_ivf_bytes_read"] > 0, stats_json
+                        assert stats_json["cold_ivf_bytes_saved"] > stats_json["cold_ivf_bytes_read"], stats_json
+                        total_ivf = stats_json["cold_ivf_bytes_read"] + stats_json["cold_ivf_bytes_saved"]
+                        saved_pct = 100.0 * stats_json["cold_ivf_bytes_saved"] / total_ivf
+                        print(
+                            f"[PASS] Live 2-RTT Cold IVF (IVF_FLAT + IVF_SQ8) verified! "
+                            f"bytes_read={stats_json['cold_ivf_bytes_read']} / {total_ivf} "
+                            f"(saved {saved_pct:.1f}% I/O via Range GETs!)"
+                        )
+                    finally:
+                        try:
+                            rest_post(ep, "/v2/vectordb/collections/drop", {"collectionName": ivf_col}, tok)
+                        except Exception:
+                            pass
             assert int(cstats["t4_remote_reads"]) > 0, cstats
             assert int(cstats["t4_mem_hits"]) > 0, cstats
             assert int(cstats["tantivy_zero_unpack_opens"]) >= 2, cstats

@@ -6,6 +6,7 @@
 //! / L0 Parquet tombstones.
 
 pub mod catalog;
+pub mod cold_ivf;
 pub mod error;
 pub mod etcd_meta;
 pub mod expr;
@@ -32,6 +33,10 @@ pub mod tombstone;
 pub use catalog::{
     CatalogResolver, CollectionSnapshot, SNAPSHOT_SEGMENT_OCF_SCHEMA, SegmentSplit,
     SnapshotOcfResolver,
+};
+pub use cold_ivf::{
+    ColdIvfIndex, ColdIvfStats, clear_cold_ivf_cache, cold_ivf_stats, is_cold_ivf_enabled,
+    reset_cold_ivf_stats,
 };
 pub use error::{Error, Result};
 pub use etcd_meta::{EtcdMetaConfig, EtcdMetaResolver};

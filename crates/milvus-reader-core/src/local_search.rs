@@ -19,6 +19,10 @@ use milvus_knowhere::{
     KnowhereBinarySet, KnowhereDType, KnowhereIndex, VectorBuffer, bruteforce_search,
 };
 
+use crate::cold_ivf::{
+    ColdIvfIndex, clear_cold_ivf_cache, cold_ivf_stats, extract_nprobe_from_params,
+    is_cold_ivf_enabled, reset_cold_ivf_stats,
+};
 use crate::error::{Error, Result};
 use crate::expr::FilterExpr;
 use crate::index_artifact::{
@@ -34,7 +38,7 @@ static INDEX_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 static INDEXED_SEARCHES: AtomicU64 = AtomicU64::new(0);
 static BRUTEFORCE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-/// Snapshot of process-wide Knowhere index execution & L1 LRU cache counters.
+/// Snapshot of process-wide Knowhere + 2-RTT Cold IVF index execution & L1 LRU cache counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LocalIndexSearchStats {
     pub cache_hits: u64,
@@ -43,6 +47,9 @@ pub struct LocalIndexSearchStats {
     pub bruteforce_fallbacks: u64,
     pub cached_bytes: u64,
     pub evictions: u64,
+    pub cold_ivf_searches: u64,
+    pub cold_ivf_bytes_read: u64,
+    pub cold_ivf_bytes_saved: u64,
 }
 
 pub fn local_index_search_stats() -> LocalIndexSearchStats {
@@ -50,13 +57,17 @@ pub fn local_index_search_stats() -> LocalIndexSearchStats {
         .lock()
         .map(|g| (g.current_bytes(), g.evictions()))
         .unwrap_or((0, 0));
+    let civf = cold_ivf_stats();
     LocalIndexSearchStats {
-        cache_hits: INDEX_CACHE_HITS.load(Ordering::Relaxed),
-        cache_misses: INDEX_CACHE_MISSES.load(Ordering::Relaxed),
+        cache_hits: INDEX_CACHE_HITS.load(Ordering::Relaxed) + civf.header_hits,
+        cache_misses: INDEX_CACHE_MISSES.load(Ordering::Relaxed) + civf.header_misses,
         indexed_searches: INDEXED_SEARCHES.load(Ordering::Relaxed),
         bruteforce_fallbacks: BRUTEFORCE_FALLBACKS.load(Ordering::Relaxed),
-        cached_bytes,
+        cached_bytes: cached_bytes + civf.header_cache_bytes,
         evictions,
+        cold_ivf_searches: civf.searches,
+        cold_ivf_bytes_read: civf.bytes_read,
+        cold_ivf_bytes_saved: civf.bytes_saved(),
     }
 }
 
@@ -65,6 +76,7 @@ pub fn reset_local_index_search_stats() {
     INDEX_CACHE_MISSES.store(0, Ordering::Relaxed);
     INDEXED_SEARCHES.store(0, Ordering::Relaxed);
     BRUTEFORCE_FALLBACKS.store(0, Ordering::Relaxed);
+    reset_cold_ivf_stats();
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -104,6 +116,15 @@ pub fn clear_local_index_cache() {
     if let Ok(mut guard) = global_index_cache().lock() {
         guard.clear();
     }
+    clear_cold_ivf_cache();
+}
+
+fn is_cold_ivf_candidate(index_type: &str, dtype: KnowhereDType) -> bool {
+    dtype == KnowhereDType::Fp32
+        && matches!(
+            index_type.to_ascii_uppercase().as_str(),
+            "IVF_FLAT" | "IVF_SQ8"
+        )
 }
 
 /// Proactively warm Knowhere vector indexes for `segments` into L2 `t4` NVMe and L1 RAM LRU.
@@ -126,6 +147,15 @@ pub async fn warmup_segment_vector_indexes(
             if let Some(idx_info) = seg.manifest().find_vector_index(col, Some(&phys), field_id) {
                 let dtype = infer_vector_dtype(seg, col, KnowhereDType::Fp32)
                     .unwrap_or(KnowhereDType::Fp32);
+                if is_cold_ivf_enabled()
+                    && is_cold_ivf_candidate(&idx_info.index_type, dtype)
+                    && ColdIvfIndex::open_cached(seg.client(), &seg.manifest().base_path, idx_info)
+                        .await
+                        .is_ok()
+                {
+                    warmed += 1;
+                    continue;
+                }
                 if load_or_get_cached_index(seg, idx_info, dtype).await.is_ok() {
                     warmed += 1;
                 }
@@ -263,64 +293,124 @@ pub async fn search_segments_local_hits(
                     expected_dtype
                 )));
             }
-            let cached = load_or_get_cached_index(seg, idx_info, expected_dtype).await?;
-            let metric = req
-                .metric_type
-                .as_deref()
-                .or(cached.metric_type.as_deref())
-                .unwrap_or_else(|| default_metric_for_dtype(expected_dtype))
-                .to_ascii_uppercase();
-            if effective_metric.is_none() {
-                effective_metric = Some(metric.clone());
-            }
-
-            let search_json = build_search_params_json(
-                &cached.index_type,
-                &metric,
-                req.top_k,
-                req.search_params_json.as_deref(),
-            )?;
 
             let total_rows = seg.total_rows() as usize;
             let logical_excluded = surviving
                 .as_ref()
                 .map(|rows| build_exclusion_bitset(total_rows, rows));
 
-            let (phys_bitset_owned, phys_bits) = match (&logical_excluded, &cached.nullable_map) {
-                (Some(log_bits), Some(map)) => {
-                    let projected = map.project_excluded_bitset(log_bits);
-                    let bits = map.physical_rows() as i64;
-                    (Some(projected), bits)
+            // 2-RTT Cold IVF Range-Read fast path (Turbopuffer-style):
+            // Reads ONLY header + centroids (cached in L1) + top `nprobe` inverted lists
+            // via parallel Range GETs through `spiraldb/t4`, avoiding full-index downloads.
+            let cold_ivf_hits = if is_cold_ivf_enabled()
+                && is_cold_ivf_candidate(&idx_info.index_type, expected_dtype)
+                && let Some(query_f32) = req.query.as_f32_slice()
+            {
+                match ColdIvfIndex::open_cached(seg.client(), &seg.manifest().base_path, idx_info)
+                    .await
+                {
+                    Ok(cold) => {
+                        let nprobe = extract_nprobe_from_params(req.search_params_json.as_deref());
+                        match cold
+                            .search(
+                                seg.client(),
+                                query_f32,
+                                req.top_k,
+                                nprobe,
+                                logical_excluded.as_deref(),
+                            )
+                            .await
+                        {
+                            Ok(pairs) => {
+                                if effective_metric.is_none() {
+                                    effective_metric = Some(
+                                        req.metric_type
+                                            .clone()
+                                            .unwrap_or_else(|| cold.metric_type().to_string())
+                                            .to_ascii_uppercase(),
+                                    );
+                                }
+                                INDEXED_SEARCHES.fetch_add(1, Ordering::Relaxed);
+                                let label = cold.index_type_label().to_string();
+                                Some(
+                                    pairs
+                                        .into_iter()
+                                        .map(|(logical_row, distance)| LocalVectorHit {
+                                            segment_idx: seg_idx,
+                                            logical_row,
+                                            distance,
+                                            index_used: label.clone(),
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                    Err(_) => None,
                 }
-                (Some(log_bits), None) => (Some(log_bits.clone()), total_rows as i64),
-                (None, _) => (None, 0),
+            } else {
+                None
             };
 
-            let bitset_arg = phys_bitset_owned
-                .as_deref()
-                .map(|bytes| (bytes, phys_bits));
+            if let Some(hits) = cold_ivf_hits {
+                hits
+            } else {
+                let cached = load_or_get_cached_index(seg, idx_info, expected_dtype).await?;
+                let metric = req
+                    .metric_type
+                    .as_deref()
+                    .or(cached.metric_type.as_deref())
+                    .unwrap_or_else(|| default_metric_for_dtype(expected_dtype))
+                    .to_ascii_uppercase();
+                if effective_metric.is_none() {
+                    effective_metric = Some(metric.clone());
+                }
 
-            let res = cached
-                .index
-                .search(&req.query, bitset_arg, req.top_k, &search_json)?;
-            INDEXED_SEARCHES.fetch_add(1, Ordering::Relaxed);
+                let search_json = build_search_params_json(
+                    &cached.index_type,
+                    &metric,
+                    req.top_k,
+                    req.search_params_json.as_deref(),
+                )?;
 
-            let label = cached.index_type.clone();
-            res.hits_for_query(0)
-                .into_iter()
-                .filter_map(|(id, distance)| {
-                    let logical_row = match &cached.nullable_map {
-                        Some(map) => map.to_logical(id)? as u64,
-                        None => u64::try_from(id).ok()?,
+                let (phys_bitset_owned, phys_bits) =
+                    match (&logical_excluded, &cached.nullable_map) {
+                        (Some(log_bits), Some(map)) => {
+                            let projected = map.project_excluded_bitset(log_bits);
+                            let bits = map.physical_rows() as i64;
+                            (Some(projected), bits)
+                        }
+                        (Some(log_bits), None) => (Some(log_bits.clone()), total_rows as i64),
+                        (None, _) => (None, 0),
                     };
-                    Some(LocalVectorHit {
-                        segment_idx: seg_idx,
-                        logical_row,
-                        distance,
-                        index_used: label.clone(),
+
+                let bitset_arg = phys_bitset_owned
+                    .as_deref()
+                    .map(|bytes| (bytes, phys_bits));
+
+                let res = cached
+                    .index
+                    .search(&req.query, bitset_arg, req.top_k, &search_json)?;
+                INDEXED_SEARCHES.fetch_add(1, Ordering::Relaxed);
+
+                let label = cached.index_type.clone();
+                res.hits_for_query(0)
+                    .into_iter()
+                    .filter_map(|(id, distance)| {
+                        let logical_row = match &cached.nullable_map {
+                            Some(map) => map.to_logical(id)? as u64,
+                            None => u64::try_from(id).ok()?,
+                        };
+                        Some(LocalVectorHit {
+                            segment_idx: seg_idx,
+                            logical_row,
+                            distance,
+                            index_used: label.clone(),
+                        })
                     })
-                })
-                .collect::<Vec<_>>()
+                    .collect::<Vec<_>>()
+            }
         } else {
             let metric = req
                 .metric_type
@@ -891,6 +981,12 @@ fn extract_binary_rows(
 }
 
 #[cfg(test)]
+pub(crate) fn global_index_stats_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
@@ -1173,6 +1269,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_segment_hnsw_ivf_diskann_and_bruteforce_with_tombstones_and_filter() {
+        let _guard = global_index_stats_test_lock().lock().await;
         clear_local_index_cache();
         reset_local_index_search_stats();
         let tmp = tempfile::tempdir().unwrap();

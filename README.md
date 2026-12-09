@@ -80,7 +80,8 @@ flowchart TB
   - Vortex v2 (`milvus.v2_zoned_row_group` ZoneMap pruning + compressed random `take`) & Parquet 58 mixed column groups.
   - Two-Phase Late Materialization, inline & external Vortex TEXT LOB decoding, schema evolution (`default_value`), and full Milvus 3.0 type coverage (`FloatVector`, `Int8Vector`, `Float16Vector`, `BFloat16Vector`, `BinaryVector`, `SparseFloatVector`, `Timestamptz`, `JSON`, `Text`, `Array`, `Struct`, `Geometry`).
   - Strict tombstone visibility (`delete_ts > insert_ts`) across segment `_delta/` and collection L0 Parquet / `0x00fffabc` delete overlays.
-- **In-Process Vector ANN (`zilliztech/knowhere` C ABI v1)**:
+- **In-Process Vector ANN (`zilliztech/knowhere` C ABI v1 + 2-RTT Cold IVF Range-Read)**:
+  - **2-RTT Object-Storage Cold Vector Search (`IVF_FLAT` + `IVF_SQ8`)**: Parses Faiss `IwFl` / `IwSq` headers & `IndexIVFFlatCosine` `with_norm` layouts directly across single Milvus binlogs (`0x00fffabc`) and multi-slice `SLICE_META` objects. Caches only lightweight centroids + offset table in L1 RAM (`MILVUS_DUCKDB_L1_COLD_IVF_MB`), then executes parallel `Range GET`s of only the top `nprobe` inverted lists through `spiraldb/t4` — avoiding full-index downloads on cold queries.
   - All 5 Milvus vector dtypes (**FP32**, **INT8**, **BIN1**, **FP16**, **BF16**) across `HNSW`, `IVF_FLAT`, `IVF_SQ8`, `IVF_PQ`, `SCANN`, `FLAT`, `BIN_*`, and `DISKANN`, with automatic SIMD/BLAS brute-force fallback on unindexed segments.
   - LSB-first tombstone + scalar pre-filter `Bitset` pruning and cross-segment Top-K merge.
 - **In-Process Full-Text, Scalar Pushdown & Custom Analyzers (`zilliztech/tantivy` V7)**:
