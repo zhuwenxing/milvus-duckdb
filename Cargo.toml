@@ -72,7 +72,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "fs", "macros", 
 toml = "0.8"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-tls"] }
 half = "2"
 
 [profile.release]
