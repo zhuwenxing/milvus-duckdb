@@ -12,34 +12,27 @@ The repository [`Dockerfile`](../Dockerfile) includes a minimal, non-root **`run
 # Build the lean production container image
 docker buildx build --target runtime --build-arg BUILD_PROFILE=release -t milvus-sql:v0.1.0 .
 
-# Run Arrow Flight SQL 58 gRPC server with persistent NVMe L2 cache
+# Run stateless Arrow Flight SQL 58 server with declarative server.toml + NVMe L2 cache + Prometheus /metrics
 docker run -d --name milvus-sql \
   -p 50051:50051 \
+  -p 9091:9091 \
   -v /mnt/nvme/milvus-cache:/var/cache/milvus-sql \
-  -v ./init.sql:/etc/milvus-sql/init.sql:ro \
+  -v ./deploy/server.toml.example:/etc/milvus-sql/server.toml:ro \
   -e MILVUS_DUCKDB_CACHE_DIR=/var/cache/milvus-sql \
   -e MILVUS_DUCKDB_T4_MEM_MB=2048 \
   -e MILVUS_DUCKDB_T4_DISK_MB=32768 \
   -e MILVUS_DUCKDB_T4_PERSIST=1 \
   -e MILVUS_DUCKDB_L1_VECTOR_MB=4096 \
+  -e MILVUS_SQL_AUTH_TOKEN=replace-with-secret \
   -e AWS_REGION=us-east-1 \
   milvus-sql:v0.1.0 \
-  serve --listen 0.0.0.0:50051 --init /etc/milvus-sql/init.sql
+  serve --config /etc/milvus-sql/server.toml
 ```
 
-Example `init.sql` (bootstraps custom analyzers and mounts tables on server startup):
-
-```sql
-CREATE ANALYZER cn_domain (
-    TOKENIZER = 'jieba',
-    DICT = ['_default_', '向量数据库', '混合检索'],
-    FILTERS = ['cnalphanumonly', 'lowercase']
-);
-
-CREATE EXTERNAL TABLE prod_docs
-STORED AS MILVUS
-LOCATION 's3://my-milvus-bucket/files/snapshots/100/metadata/1.json';
-```
+See [`deploy/server.toml.example`](../deploy/server.toml.example) for the complete declarative configuration schema:
+- **Server & Security**: `listen`, `admin_listen` (`/healthz`, `/readyz`, Prometheus `/metrics`), `read_only = true`, `auth_token` (Bearer), `basic_auth_user`/`basic_auth_password` (JDBC/DBeaver), `tls_cert`/`tls_key`, and JSON `audit_log`.
+- **Guardrails**: DataFusion `FairSpillPool` (`max_memory_mb` + `spill_dir`), `max_concurrent_queries`, and `query_timeout_secs`.
+- **Cold/Warm/Hot Cache Lifecycle**: `lazy = true` (~0 startup RAM for cold collections), `metadata_ttl_secs`, `lazy_table_evict_secs`, `background_sweep_secs`, and startup `warmup_tables`.
 
 ---
 

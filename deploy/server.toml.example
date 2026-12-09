@@ -1,0 +1,58 @@
+# Reference declarative configuration for `milvus-sql serve --config /etc/milvus-sql/server.toml`
+# Serverless Cold-Tier & Lakehouse SQL Engine for Milvus 3.0 StorageV3
+
+[server]
+# Arrow Flight SQL 58 gRPC endpoint
+listen = "0.0.0.0:50051"
+# HTTP admin endpoint exposing /healthz, /readyz, and Prometheus /metrics
+admin_listen = "0.0.0.0:9091"
+# Strict read-only lakehouse mode (rejects INSERT/UPSERT/DELETE/CREATE TABLE/DROP TABLE)
+read_only = true
+# Optional Bearer token (can also be supplied via MILVUS_SQL_AUTH_TOKEN env var)
+# auth_token = "change-me"
+# Optional Basic Auth credentials (for JDBC / DBeaver / Flight SQL handshake)
+# basic_auth_user = "analyst"
+# basic_auth_password = "change-me"
+# Optional TLS PEM files for grpc+tls://
+# tls_cert = "/etc/milvus-sql/tls/tls.crt"
+# tls_key = "/etc/milvus-sql/tls/tls.key"
+# Structured JSON query audit logs to stderr
+audit_log = true
+
+[limits]
+# DataFusion FairSpillPool memory budget in MiB (0 = unlimited)
+max_memory_mb = 4096
+# Spill directory for large sorts / aggregations
+spill_dir = "/var/cache/milvus-sql/spill"
+# Maximum concurrent executing SQL queries
+max_concurrent_queries = 64
+# Per-statement execution timeout in seconds
+query_timeout_secs = 120
+
+[cache]
+# How long etcd / storage metadata stays fresh before auto-refreshing
+metadata_ttl_secs = 30
+# Evict idle lazy-opened table handles so cold namespaces consume ~0 RAM
+lazy_table_evict_secs = 600
+# Background sweep interval (refresh active mounts + evict idle tables)
+background_sweep_secs = 30
+
+# Mount one or more Milvus 3.0 storage roots directly via etcd MetaStore + Object Storage
+# (ZERO Milvus Proxy load, ZERO Snapshot creation, full Knowhere + Tantivy index acceleration!)
+[[storage]]
+alias = "lake"
+uri = "s3://milvus-bucket/files"
+etcd_endpoints = "http://milvus-etcd:2379"
+# Optional explicit etcd.rootPath override (auto-discovered from etcd if omitted)
+# etcd_root_path = "by-dev"
+db_name = "default"
+# Lazy mount: opens 0 segment manifests at startup; resolves collections on first query
+lazy = true
+# Optional list of hot collections to proactively warm into NVMe t4 + L1 RAM on startup
+warmup_tables = []
+s3_endpoint = "http://milvus-minio:9000"
+s3_region = "us-east-1"
+# Prefer IAM / IRSA in production; static keys shown for MinIO / dev
+# s3_access_key = "minioadmin"
+# s3_secret_key = "minioadmin"
+s3_allow_http = true

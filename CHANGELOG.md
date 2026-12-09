@@ -7,6 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- **Serverless Cold-Tier Engine Foundation (`milvus-sql` Step 1)**:
+  - Declarative [`server.toml`](deploy/server.toml.example) configuration (`milvus-sql serve --config server.toml`) with automatic multi-storage mounting, startup index warmup, and CLI/env overrides.
+  - Lazy, TTL-refreshing storage catalog (`LazyStorageSchemaProvider` with `LAZY = true`, `REFRESH STORAGE [<alias>]`, background metadata refresh, and idle cold-table eviction).
+  - Proactive cache warming (`WARMUP TABLE <tbl> [COLUMNS (...)]`) populating L2 `t4` NVMe and L1 RAM Knowhere & Tantivy caches.
+  - Server hardening: Flight SQL Bearer + Basic auth + optional TLS (`tonic` `tls-ring`), ticket TTL cleanup, `--read-only` lakehouse enforcement, DataFusion `FairSpillPool` memory budget + disk spill, concurrency semaphore, per-query timeout, and structured JSON query audit logging.
+  - Zero-dependency HTTP admin server (`--admin-listen`) exposing `/healthz`, `/readyz`, and Prometheus `/metrics` (query latency histogram, `t4` RAM/NVMe/S3 counters, Knowhere/Tantivy/ZoneMap stats).
 - **Direct Milvus `etcd` MetaStore + Object-Storage Reading (Zero Milvus Proxy, Zero Snapshot, Full Indexes)**:
   - `EtcdMetaResolver` (`crates/milvus-reader-core/src/etcd_meta.rs`) connecting read-only to etcd v3 HTTP/JSON (`/v3/kv/range` + optional `/v3/auth/authenticate`) with automatic `etcd.rootPath` discovery and pure-Rust `prost` decoding of Milvus 3.0 `DatabaseInfo`, `CollectionInfo`, `FieldSchema`, `SegmentInfo` (`manifest_path`), separated `datacoord-meta/deltalog` `FieldBinlog`, `FieldIndex`, and `SegmentIndex` across all 3 `IndexStorePathVersion` layouts (`v0` `index_files/`, `v1` `index_v1/`, `v2` `_index/`).
   - Exposed via `ETCD_ENDPOINTS` / `ETCD_ROOT_PATH` / `ETCD_USERNAME` / `ETCD_PASSWORD` in `milvus-sql` (`ATTACH STORAGE`, `CREATE EXTERNAL TABLE`) and DuckDB (`milvus_storage_collections`, `milvus_storage_scan`), verified live with Knowhere HNSW + Tantivy `INVERTED`/BM25 index acceleration and zero Proxy traffic.

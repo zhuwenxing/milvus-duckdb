@@ -7,7 +7,7 @@
 [![DataFusion](https://img.shields.io/badge/Apache%20DataFusion-53.0-informational.svg)](crates/milvus-sql/Cargo.toml)
 [![DuckDB](https://img.shields.io/badge/DuckDB-v2.0.1%20C%20API%20v2-yellow.svg)](crates/milvus-duckdb-ext/Cargo.toml)
 
-**A production-grade FDAP/FDAV SQL Engine & DuckDB `v2.0.1` Extension for Milvus 3.0 — supporting Direct `bucket` + `rootPath` StorageV3 Reading (zero Snapshot required), GC-Pinned Snapshot Analytics, and Real-Time Growing+Sealed SQL (`ATTACH` / `INSERT` / `UPSERT` / `DELETE`).**
+**A Serverless Cold-Tier & Lakehouse SQL Engine for Milvus 3.0 — Object-Storage-First (S3/MinIO + etcd MetaStore, zero QueryNode RAM, zero Proxy load, zero Snapshot), 3-tier S3 → NVMe (`t4`) → RAM caching, in-process Knowhere vector ANN + Tantivy V7 BM25/inverted search, exposed over stateless Apache Arrow Flight SQL 58 and DuckDB `v2.0.1`.**
 
 Built natively on **Apache Arrow Flight SQL 58 + Apache DataFusion 53 + Apache Arrow 58 + Vortex v2 + Parquet 58 + `object_store 0.13` + `spiraldb/t4` + Knowhere C ABI v1 + Tantivy V7 + DuckDB 2.0 C API v2**.
 
@@ -15,7 +15,12 @@ Built natively on **Apache Arrow Flight SQL 58 + Apache DataFusion 53 + Apache A
 
 ## Why milvus-duckdb?
 
-Milvus 3.0 stores collections in open **StorageV3** layouts (Vortex v2 + Parquet + Avro OCF manifests + published Knowhere vector indexes + Tantivy V7 full-text/inverted indexes) on S3/MinIO/GCS/Azure. `milvus-duckdb` lets you run analytical SQL, vector ANN search, BM25 full-text search, and Hybrid RRF search **directly against object storage** — either via a **native FDAP SQL engine & Arrow Flight SQL server** or inside **DuckDB 2.0.1**:
+Milvus 3.0 persists collections in open **StorageV3** layouts (Vortex v2 + Parquet + Avro OCF manifests + published Knowhere vector indexes + Tantivy V7 full-text/inverted indexes) on S3/MinIO/GCS/Azure. Running analytical SQL, cold-tier vector/BM25 search, or multi-table lakehouse JOINs inside RAM-resident QueryNodes is expensive.
+
+`milvus-duckdb` provides a **stateless Serverless SQL compute layer** directly over Milvus 3.0 object storage + etcd MetaStore:
+- **Zero QueryNode Memory & Zero Proxy Load**: Cold collections consume ~0 RAM (`LAZY = true` + idle handle eviction); warm collections hit local NVMe (`spiraldb/t4`) and hot collections hit L1 RAM (`WARMUP TABLE`).
+- **Full Index Acceleration Without Snapshots**: Reads active segments, L0 deltalogs, and published Knowhere (`HNSW`, `IVF_*`, `SCANN`, `DISKANN`) + Tantivy V7 (`INVERTED`, BM25) indexes directly from S3 + etcd MetaStore.
+- **Standard SQL Ecosystem**: Connect any BI/data client via **Arrow Flight SQL 58** (`milvus-sql serve`) or embed directly inside **DuckDB `v2.0.1`** (`milvus.duckdb_extension`).
 
 ```mermaid
 flowchart TB
@@ -91,38 +96,31 @@ flowchart TB
 
 ## 60-Second Quick Start
 
-### Option A — Native FDAP SQL (`milvus-sql` CLI & Flight SQL Server)
+### Option A — Serverless Flight SQL Server (`milvus-sql serve --config server.toml`)
 
-#### 1. Direct `bucket` + `rootPath` Storage Reading (Zero Proxy, Zero Snapshot — Recommended)
+Mount one or more Milvus 3.0 storage roots declaratively via [`deploy/server.toml.example`](deploy/server.toml.example) — with **lazy collection loading (~0 startup RAM)**, **read-only protection**, **DataFusion `FairSpillPool` memory caps & query timeouts**, **Bearer/Basic Auth + TLS**, and **HTTP `/healthz`, `/readyz`, Prometheus `/metrics`**:
 
-Point directly at your Milvus 3.0 object-storage `bucket` + `rootPath` (`minio.rootPath`, e.g. `s3://my-bucket/files`). Choose your metadata mode:
-- **Direct `etcd` MetaStore + Storage (Zero Milvus Proxy, Zero Snapshot, Full Indexes)**: Pass `ETCD_ENDPOINTS` (`http://etcd:2379`). Reads Milvus 3.0's `db-info`, `collection-info`, `fields`, `datacoord-meta/s/` (`manifest_path`), `datacoord-meta/deltalog/`, and `field-index`/`segment-index` directly from etcd v3 — delivering exact logical schemas, active-only segments (zero S3 `ListObjects`, zero pre-compaction duplicates), L0 tombstones, and **full Knowhere HNSW/IVF/DISKANN + Tantivy `INVERTED`/BM25 index acceleration** without ever touching Milvus Proxy!
-- **Pure S3/MinIO Only (Zero Proxy & Zero etcd)**: Omit both `ETCD_ENDPOINTS` and `MILVUS_ENDPOINT` to scan `{rootPath}/insert_log/` directly.
-- **Optional Proxy Metadata Assist**: Or pass `MILVUS_ENDPOINT` for read-only `DescribeCollection` + `DescribeSegments` filtering (still zero Snapshot).
+```bash
+milvus-sql serve --config deploy/server.toml.example
+```
+
+Or mount and query interactively via `milvus-sql` / any Arrow Flight SQL client (ADBC, PyArrow, JDBC, DBeaver):
 
 ```sql
--- Mount the entire Milvus 3.0 storage root via etcd + S3 (ZERO Milvus Proxy, ZERO Snapshot!)
+-- 1. Mount Milvus 3.0 storage root via Direct etcd MetaStore + S3 (ZERO Proxy, ZERO Snapshot!)
 ATTACH STORAGE 's3://my-bucket/files' AS lake (
-    ETCD_ENDPOINTS  = 'http://etcd:2379',        -- direct etcd MetaStore (auto-discovers etcd.rootPath!)
-    -- ETCD_ROOT_PATH = 'by-dev',                -- optional override
+    ETCD_ENDPOINTS  = 'http://etcd:2379',        -- auto-discovers etcd.rootPath
+    LAZY            = true,                      -- 0 manifests opened at mount time
     S3_ENDPOINT     = 'http://minio:9000',
     S3_ACCESS_KEY   = 'minioadmin',
     S3_SECRET_KEY   = 'minioadmin',
     S3_ALLOW_HTTP   = true
 );
 
--- Register a custom Chinese + synonym BM25 analyzer (no raw JSON required)
-CREATE ANALYZER cn_domain (
-    TOKENIZER = 'jieba',
-    MODE = 'exact',
-    HMM = true,
-    DICT = ['_default_', '向量数据库', '混合检索'],
-    FILTERS = ['cnalphanumonly', 'lowercase'],
-    STOP_WORDS = ['的', '了'],
-    SYNONYMS = ['milvus => milvusdb']
-);
+-- 2. Optional: proactively warm a hot collection's Knowhere & Tantivy indexes into NVMe t4 + L1 RAM
+WARMUP TABLE lake.articles;
 
--- Analytical SQL, Vector ANN, BM25 Full-Text, and Hybrid RRF directly on S3 StorageV3!
+-- 3. Analytical SQL, Vector ANN, BM25 Full-Text, and Hybrid RRF directly on S3 StorageV3!
 SELECT category, COUNT(*) AS cnt FROM lake.articles GROUP BY category;
 
 SELECT id, category, vector_distance(embedding, [0.1, 0.2, 0.3, 0.4]) AS dist
@@ -131,64 +129,37 @@ WHERE category = 'infra'
 ORDER BY dist ASC
 LIMIT 10;
 
-SELECT id, body, bm25_score(body, 'Milvus 向量数据库', 'cn_domain') AS score
+SELECT id, body, bm25_score(body, 'milvus lakehouse hybrid') AS score
 FROM lake.articles
-WHERE text_match(body, 'Milvus 向量数据库', 'cn_domain') AND category = 'infra'
+WHERE text_match(body, 'milvus lakehouse hybrid') AND category = 'infra'
 ORDER BY score DESC
 LIMIT 10;
 
 SELECT id, body,
        rrf_score(
            vector_distance(embedding, [0.1, 0.2, 0.3, 0.4]),
-           bm25_score(body, 'Milvus 向量数据库', 'cn_domain'),
+           bm25_score(body, 'milvus lakehouse hybrid'),
            60.0
        ) AS score
 FROM lake.articles
 WHERE category = 'infra'
 ORDER BY score DESC
 LIMIT 10;
+
+-- 4. Re-sync newly flushed / compacted segments from etcd on demand (also runs automatically by TTL)
+REFRESH STORAGE lake;
 ```
 
-#### 2. Real-Time Read-Write Mode (Growing + Sealed via Milvus REST v2)
-
-```sql
--- Auto-mount an entire Milvus 3.0 database in live mode
-ATTACH 'milvus://milvus-host:19530/default' AS prod (TOKEN = 'root:Milvus');
-
--- Create a Milvus 3.0 collection + AUTOINDEX with pure SQL DDL
-CREATE TABLE prod.articles (
-    id BIGINT PRIMARY KEY,
-    category VARCHAR,
-    score BIGINT,
-    body TEXT,
-    embedding FLOAT[4]
-);
-
--- Insert & Upsert via Milvus StreamingNode/WAL (accepts VALUES or any SELECT/Parquet query!)
-INSERT INTO prod.articles (id, category, score, body, embedding)
-VALUES
-    (1, 'infra', 100, 'milvus real-time sql', [1.0, 0.0, 0.0, 0.0]),
-    (2, 'ai',    200, 'vector database',      [0.0, 1.0, 0.0, 0.0]);
-
-UPSERT INTO prod.articles (id, category, score, body, embedding)
-VALUES (1, 'infra', 999, 'updated real-time row', [1.0, 0.0, 0.0, 0.0]);
-
--- Real-time SQL query & vector ANN search immediately see Growing rows (no flush, no snapshot!)
-SELECT id, category, score, body FROM prod.articles WHERE category = 'infra';
-SELECT id, category, vector_distance(embedding, [0.0, 1.0, 0.0, 0.0]) AS dist
-FROM prod.articles ORDER BY dist ASC LIMIT 5;
-
-DELETE FROM prod.articles WHERE id = 1;
-```
+> **Three Direct-Storage Metadata Modes**: Pass `ETCD_ENDPOINTS` (recommended: zero Proxy, zero S3 `ListObjects`, full Knowhere/Tantivy indexes), omit both `ETCD_ENDPOINTS` and `MILVUS_ENDPOINT` for pure S3-only scanning, or pass `MILVUS_ENDPOINT` for read-only Proxy metadata assist. For real-time Growing+Sealed read-write mode (`ATTACH 'milvus://...'`), see [`docs/sql-reference.md`](docs/sql-reference.md).
 
 ```bash
-# Run SQL scripts, interactive REPL, or Arrow Flight SQL 58 gRPC server
+# Run SQL scripts, interactive REPL, or production Serverless Flight SQL server
+./dist/milvus-sql serve --config deploy/server.toml.example
 ./dist/milvus-sql -f query.sql
 ./dist/milvus-sql
-./dist/milvus-sql serve --listen 0.0.0.0:50051
 ```
 
-### Option B — DuckDB `v2.0.1` Extension
+### Option B — DuckDB `v2.0.1` Embedded Extension
 
 ```sql
 LOAD './dist/milvus.duckdb_extension';
@@ -203,7 +174,7 @@ SELECT * FROM milvus_storage_collections(
     s3_allow_http := true
 );
 
--- 2. Scan StorageV3 directly from bucket + rootPath with filter/projection pushdown
+-- 2. Parallel StorageV3 scan with DuckDB 2.0 filter/projection pushdown & L0 tombstones
 SELECT category, COUNT(*) AS cnt
 FROM milvus_storage_scan(
     's3://my-bucket/files',
@@ -216,22 +187,13 @@ FROM milvus_storage_scan(
 )
 GROUP BY category;
 
--- 3. Custom BM25 Analyzer + Hybrid Search (works on bucket/rootPath, insert_log/<col_id>, or Snapshot JSON)
-CALL milvus_create_analyzer(
-    'cn_domain',
-    tokenizer := 'jieba',
-    dict := ['_default_', '向量数据库'],
-    filters := ['cnalphanumonly', 'lowercase'],
-    synonyms := ['milvus => milvusdb']
-);
-
+-- 3. In-process Hybrid Vector ANN + BM25 RRF search
 SELECT id, _rrf_score, _vector_distance, _bm25_score, _index_used
 FROM milvus_hybrid_search(
     's3://my-bucket/files/snapshots/100/metadata/1.json',
     'embedding', [0.1, 0.2, 0.3, 0.4]::FLOAT[],
-    'body', 'Milvus 向量数据库',
+    'body', 'milvus lakehouse hybrid',
     top_k := 10,
-    analyzer := 'cn_domain',
     filter := 'category = ''infra''',
     s3_endpoint := 'http://minio:9000',
     s3_access_key := 'minioadmin',

@@ -53,7 +53,7 @@ pub use local_search::{
     LocalIndexSearchStats, LocalVectorHit, LocalVectorSearchRequest, clear_local_index_cache,
     float_query_to_vector_buffer, infer_vector_dtype, is_similarity_metric,
     local_index_search_stats, local_search_output_schema, reset_local_index_search_stats,
-    search_segments_local, search_segments_local_hits,
+    search_segments_local, search_segments_local_hits, warmup_segment_vector_indexes,
 };
 pub use manifest::{
     ColumnGroup, ColumnGroupFile, ColumnGroupFormat, DeltaLogEntry, ManifestIndexInfo,
@@ -70,6 +70,7 @@ pub use text_search::{
     LocalTextHit, LocalTextSearchRequest, TantivySearchStats, clear_tantivy_index_cache,
     reset_tantivy_search_stats, search_segments_text, search_segments_text_hits,
     tantivy_search_stats, text_search_output_schema, try_eval_filter_via_inverted_index,
+    warmup_segment_text_indexes,
 };
 #[cfg(all(feature = "knowhere", feature = "tantivy"))]
 pub use text_search::{

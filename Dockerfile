@@ -273,10 +273,10 @@ ENV MILVUS_DUCKDB_CACHE_DIR=/var/cache/milvus-sql \
     LD_LIBRARY_PATH=/usr/local/bin/knowhere
 
 USER milvus
-RUN /usr/local/bin/milvus-sql --help && /usr/local/bin/milvus-sql -c "SHOW ANALYZERS;"
-EXPOSE 50051
+RUN /usr/local/bin/milvus-sql --help && /usr/local/bin/milvus-sql -c "SELECT 1;"
+EXPOSE 50051 9091
 ENTRYPOINT ["/usr/local/bin/milvus-sql"]
-CMD ["serve", "--listen", "0.0.0.0:50051"]
+CMD ["serve", "--listen", "0.0.0.0:50051", "--admin-listen", "0.0.0.0:9091", "--read-only"]
 
 # ---------------------------------------------------------------------------
 # Stage: export — extract milvus.duckdb_extension + milvus-sql + knowhere/

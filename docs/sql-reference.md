@@ -15,18 +15,28 @@ Mount an entire Milvus 3.0 storage root (`s3://<bucket>/<rootPath>`, `minio://..
 ```sql
 -- Recommended: direct etcd MetaStore + S3 — zero Proxy, zero Snapshot, full Knowhere + Tantivy indexes!
 ATTACH STORAGE 's3://my-bucket/files' AS lake (
-    ETCD_ENDPOINTS  = 'http://etcd:2379',         -- comma-separated etcd v3 endpoints (auto-discovers etcd.rootPath!)
-    ETCD_ROOT_PATH  = 'by-dev',                   -- optional explicit etcd.rootPath override
+    ETCD_ENDPOINTS    = 'http://etcd:2379',       -- comma-separated etcd v3 endpoints (auto-discovers etcd.rootPath!)
+    ETCD_ROOT_PATH    = 'by-dev',                 -- optional explicit etcd.rootPath override
+    LAZY              = true,                     -- 0 segment manifests opened at mount time (opens on first query)
+    METADATA_TTL_SECS = 30,                       -- auto-refresh stale collection metadata after 30s
     -- ETCD_USERNAME = '...', ETCD_PASSWORD = '...',
     -- MILVUS_ENDPOINT = 'http://milvus:19530',   -- alternative: read-only Proxy DescribeCollection + DescribeSegments
-    DB_NAME         = 'default',
-    S3_ENDPOINT     = 'http://minio:9000',
-    S3_REGION       = 'us-east-1',
-    S3_ACCESS_KEY   = 'minioadmin',
-    S3_SECRET_KEY   = 'minioadmin',
-    S3_ALLOW_HTTP   = true,
-    INCLUDE_DROPPED = false
+    DB_NAME           = 'default',
+    S3_ENDPOINT       = 'http://minio:9000',
+    S3_REGION         = 'us-east-1',
+    S3_ACCESS_KEY     = 'minioadmin',
+    S3_SECRET_KEY     = 'minioadmin',
+    S3_ALLOW_HTTP     = true,
+    INCLUDE_DROPPED   = false
 );
+
+-- Proactively warm hot collection indexes into L2 t4 NVMe + L1 RAM LRU
+WARMUP TABLE lake.articles;
+WARMUP TABLE lake.articles COLUMNS (embedding, body);
+
+-- Re-sync newly flushed / compacted segments from etcd/S3 on demand
+REFRESH STORAGE lake;
+REFRESH STORAGE;
 
 -- Query any discovered collection with full analytical SQL, Knowhere HNSW/IVF ANN, Tantivy BM25, or Hybrid RRF
 SELECT COUNT(*) FROM lake.articles;

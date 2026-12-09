@@ -20,31 +20,44 @@
 //!   `bm25_score(...)`, `rrf_score(...)`
 //! - **Apache Arrow Flight SQL 58 gRPC Server** ([`flight_sql::serve_flight_sql`])
 
+pub mod admin;
+pub mod config;
 pub mod ddl;
 pub mod flight_sql;
+pub mod lazy_catalog;
 pub mod live_provider;
+pub mod metrics;
 pub mod provider;
 pub mod pushdown;
 pub mod udfs;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use arrow_array::{BooleanArray, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::catalog::{MemorySchemaProvider, SchemaProvider};
 use datafusion::common::{DataFusionError, Result as DfResult};
 use datafusion::datasource::TableProvider;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use milvus_reader_core::{
-    MilvusRestClient, MilvusRestConfig, StorageCollectionTarget, StorageRootResolver,
+    MilvusRestClient, MilvusRestConfig, warmup_segment_text_indexes, warmup_segment_vector_indexes,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
+use crate::config::{EngineConfig, ServerConfig};
 use crate::ddl::{
     MilvusDdl, execute_analyzer_ddl, split_sql_statements, try_parse_milvus_ddl,
 };
+use crate::lazy_catalog::LazyStorageSchemaProvider;
 use crate::live_provider::MilvusLiveTableProvider;
+use crate::metrics::EngineMetrics;
 use crate::provider::{MilvusTableConfig, MilvusTableProvider, parse_milvus_uri};
 use crate::pushdown::{parse_sql_where_to_milvus_filter, try_execute_index_pushdown};
 use crate::udfs::register_all_udfs;
@@ -58,15 +71,24 @@ struct AttachedCatalog {
     options: HashMap<String, String>,
 }
 
-/// Stateful native FDAP SQL engine for Milvus 3.0 (read-write + dual-mode).
+/// Stateful native FDAP SQL engine for Milvus 3.0 (Serverless Cold-Tier + Lakehouse + optional Live).
 pub struct MilvusSqlEngine {
     ctx: SessionContext,
-    /// Snapshot / StorageV3 segment tables (`read_mode = 'snapshot'`).
-    tables: RwLock<HashMap<String, Arc<MilvusTableProvider>>>,
-    /// Live real-time read-write Milvus tables (`read_mode = 'live'` or `ATTACH`).
+    /// StorageV3 / Snapshot / Lazy-opened tables (`read_mode = 'snapshot'` or `ATTACH STORAGE`).
+    tables: Arc<RwLock<HashMap<String, Arc<MilvusTableProvider>>>>,
+    /// Live real-time read-write Milvus tables (`read_mode = 'live'` or `ATTACH 'milvus://...'`).
     live_tables: RwLock<HashMap<String, Arc<MilvusLiveTableProvider>>>,
     /// Attached Milvus database catalogs (`ATTACH 'milvus://...' AS <alias>`).
     catalogs: RwLock<HashMap<String, AttachedCatalog>>,
+    /// Mounted Milvus 3.0 storage roots (`ATTACH STORAGE 's3://...' AS <alias>`).
+    storage_mounts: RwLock<HashMap<String, Arc<LazyStorageSchemaProvider>>>,
+    /// Guardrails & observability.
+    read_only: bool,
+    concurrency: Option<Arc<Semaphore>>,
+    query_timeout: Option<Duration>,
+    metadata_ttl: Duration,
+    lazy_table_evict: Duration,
+    metrics: Arc<EngineMetrics>,
 }
 
 impl Default for MilvusSqlEngine {
@@ -76,17 +98,57 @@ impl Default for MilvusSqlEngine {
 }
 
 impl MilvusSqlEngine {
-    /// Create a new DataFusion 53 SQL engine with all Milvus UDFs and UDTFs registered.
+    /// Create a new DataFusion 53 SQL engine with default settings and all Milvus UDFs registered.
     pub fn new() -> Self {
-        let cfg = SessionConfig::new().with_information_schema(true);
-        let ctx = SessionContext::new_with_config(cfg);
+        Self::with_config(EngineConfig::default()).expect("default MilvusSqlEngine config valid")
+    }
+
+    /// Create a production-configured [`MilvusSqlEngine`] with DataFusion `FairSpillPool`
+    /// memory budgeting, disk spill, concurrency limit, query timeout, and read-only guard.
+    pub fn with_config(cfg: EngineConfig) -> DfResult<Self> {
+        let session_cfg = SessionConfig::new().with_information_schema(true);
+        let mut rt_builder = RuntimeEnvBuilder::new();
+        if cfg.max_memory_mb > 0 {
+            let bytes = cfg.max_memory_mb.saturating_mul(1024 * 1024);
+            rt_builder = rt_builder.with_memory_pool(Arc::new(FairSpillPool::new(bytes)));
+        }
+        if let Some(ref spill_dir) = cfg.spill_dir
+            && !spill_dir.trim().is_empty()
+        {
+            let path = PathBuf::from(spill_dir);
+            let _ = std::fs::create_dir_all(&path);
+            let dm = DiskManagerBuilder::default()
+                .with_mode(DiskManagerMode::Directories(vec![path]));
+            rt_builder = rt_builder.with_disk_manager_builder(dm);
+        }
+        let runtime = Arc::new(rt_builder.build()?);
+        let ctx = SessionContext::new_with_config_rt(session_cfg, runtime);
         register_all_udfs(&ctx);
-        Self {
+
+        let concurrency = if cfg.max_concurrent_queries > 0 {
+            Some(Arc::new(Semaphore::new(cfg.max_concurrent_queries)))
+        } else {
+            None
+        };
+        let query_timeout = if cfg.query_timeout_secs > 0 {
+            Some(Duration::from_secs(cfg.query_timeout_secs))
+        } else {
+            None
+        };
+
+        Ok(Self {
             ctx,
-            tables: RwLock::new(HashMap::new()),
+            tables: Arc::new(RwLock::new(HashMap::new())),
             live_tables: RwLock::new(HashMap::new()),
             catalogs: RwLock::new(HashMap::new()),
-        }
+            storage_mounts: RwLock::new(HashMap::new()),
+            read_only: cfg.read_only,
+            concurrency,
+            query_timeout,
+            metadata_ttl: Duration::from_secs(cfg.metadata_ttl_secs),
+            lazy_table_evict: Duration::from_secs(cfg.lazy_table_evict_secs),
+            metrics: Arc::new(EngineMetrics::new(cfg.audit_log)),
+        })
     }
 
     /// Access the underlying DataFusion [`SessionContext`].
@@ -94,13 +156,103 @@ impl MilvusSqlEngine {
         &self.ctx
     }
 
-    /// List all currently mounted Milvus table names (both snapshot and live).
-    pub async fn list_tables(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.tables.read().await.keys().cloned().collect();
-        names.extend(self.live_tables.read().await.keys().cloned());
+    /// Access engine runtime metrics & readiness flag.
+    pub fn metrics(&self) -> &Arc<EngineMetrics> {
+        &self.metrics
+    }
+
+    /// Whether this engine enforces strict read-only lakehouse mode.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub async fn storage_mount_count(&self) -> usize {
+        self.storage_mounts.read().await.len()
+    }
+
+    pub async fn loaded_table_count(&self) -> usize {
+        self.tables.read().await.len() + self.live_tables.read().await.len()
+    }
+
+    /// List all registered schema names (default `public` plus mounted storage/catalog aliases).
+    pub async fn list_schemas(&self) -> Vec<String> {
+        let mut names = vec!["public".to_string()];
+        names.extend(self.storage_mounts.read().await.keys().cloned());
+        names.extend(self.catalogs.read().await.keys().cloned());
         names.sort();
         names.dedup();
         names
+    }
+
+    /// List all currently known Milvus table names (including lazily discovered storage tables).
+    pub async fn list_tables(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.tables.read().await.keys().cloned().collect();
+        names.extend(self.live_tables.read().await.keys().cloned());
+        let mounts: Vec<(String, Arc<LazyStorageSchemaProvider>)> = self
+            .storage_mounts
+            .read()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        for (alias, mount) in mounts {
+            for short in mount.table_names() {
+                names.push(format!("{alias}.{short}"));
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// Apply declarative `[[storage]]` mounts and startup `warmup_tables` from [`ServerConfig`].
+    pub async fn apply_server_config(&self, cfg: &ServerConfig) -> DfResult<()> {
+        self.metrics.ready.store(false, Ordering::Relaxed);
+        for mount in &cfg.storage {
+            if mount.uri.trim().is_empty() || mount.alias.trim().is_empty() {
+                continue;
+            }
+            let opts = mount.to_options_map();
+            self.exec_attach_storage(&mount.uri, &mount.alias, opts)
+                .await?;
+            for tbl in &mount.warmup_tables {
+                let qualified = if tbl.contains('.') {
+                    tbl.clone()
+                } else {
+                    format!("{}.{tbl}", mount.alias)
+                };
+                let _ = self.exec_warmup_table(&qualified, None).await;
+            }
+        }
+        self.metrics.ready.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Spawn a background Tokio task that periodically refreshes active storage metadata
+    /// and evicts idle lazy table handles (keeping cold-tenant RAM near 0).
+    pub fn spawn_background_maintenance(self: &Arc<Self>, interval_secs: u64) {
+        if interval_secs == 0 {
+            return;
+        }
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+            ticker.tick().await; // skip immediate tick
+            loop {
+                ticker.tick().await;
+                let mounts: Vec<Arc<LazyStorageSchemaProvider>> = engine
+                    .storage_mounts
+                    .read()
+                    .await
+                    .values()
+                    .cloned()
+                    .collect();
+                for mount in mounts {
+                    let _ = mount.evict_idle(engine.lazy_table_evict).await;
+                    let _ = mount.refresh_catalog().await;
+                }
+            }
+        });
     }
 
     /// Programmatically register a Milvus Snapshot, Segment, or Live Collection (snapshot mode).
@@ -190,15 +342,81 @@ impl MilvusSqlEngine {
         }
     }
 
-    /// Execute a single SQL statement (DDL, DML, index-accelerated query, or general DataFusion SQL).
+    /// Execute a single SQL statement with concurrency limiting, query timeout,
+    /// read-only enforcement, lazy storage catalog resolution, and Prometheus metrics.
     pub async fn execute_sql(&self, sql: &str) -> DfResult<Vec<RecordBatch>> {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return Ok(vec![]);
         }
 
+        let _permit = match &self.concurrency {
+            Some(sem) => Some(
+                sem.acquire()
+                    .await
+                    .map_err(|_| DataFusionError::Execution("server concurrency limiter closed".into()))?,
+            ),
+            None => None,
+        };
+
+        self.metrics.queries_in_flight.fetch_add(1, Ordering::Relaxed);
+        let started = Instant::now();
+
+        let fut = self.execute_sql_inner(trimmed);
+        let res = match self.query_timeout {
+            Some(limit) => match tokio::time::timeout(limit, fut).await {
+                Ok(inner) => inner,
+                Err(_) => {
+                    let secs = started.elapsed().as_secs_f64();
+                    self.metrics.queries_in_flight.fetch_sub(1, Ordering::Relaxed);
+                    self.metrics
+                        .record_query_completion("timeout", secs, 0, trimmed);
+                    return Err(DataFusionError::Execution(format!(
+                        "SQL query timed out after {}s",
+                        limit.as_secs()
+                    )));
+                }
+            },
+            None => fut.await,
+        };
+
+        let secs = started.elapsed().as_secs_f64();
+        self.metrics.queries_in_flight.fetch_sub(1, Ordering::Relaxed);
+        match &res {
+            Ok(batches) => {
+                let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+                self.metrics
+                    .record_query_completion("ok", secs, rows, trimmed);
+            }
+            Err(_) => {
+                self.metrics
+                    .record_query_completion("error", secs, 0, trimmed);
+            }
+        }
+        res
+    }
+
+    async fn execute_sql_inner(&self, trimmed: &str) -> DfResult<Vec<RecordBatch>> {
         // 1. Native Milvus DDL / DML / utility statements
         if let Some(ddl) = try_parse_milvus_ddl(trimmed)? {
+            if self.read_only {
+                let is_write = matches!(
+                    ddl,
+                    MilvusDdl::CreateLiveCollection { .. }
+                        | MilvusDdl::InsertOrUpsert { .. }
+                        | MilvusDdl::DeleteFrom { .. }
+                        | MilvusDdl::FlushTable { .. }
+                        | MilvusDdl::LoadTable { .. }
+                        | MilvusDdl::DropTable { .. }
+                        | MilvusDdl::AttachMilvus { .. }
+                );
+                if is_write {
+                    return Err(DataFusionError::Plan(
+                        "server is running in strict read-only lakehouse mode; mutating SQL is disabled"
+                            .into(),
+                    ));
+                }
+            }
             if let Some(batches) = execute_analyzer_ddl(&ddl)? {
                 return Ok(batches);
             }
@@ -213,6 +431,12 @@ impl MilvusSqlEngine {
                     alias,
                     options,
                 } => return self.exec_attach_storage(&uri, &alias, options).await,
+                MilvusDdl::RefreshStorage { alias } => {
+                    return self.exec_refresh_storage(alias.as_deref()).await;
+                }
+                MilvusDdl::WarmupTable { name, columns } => {
+                    return self.exec_warmup_table(&name, columns).await;
+                }
                 MilvusDdl::DetachMilvus { alias } => return self.exec_detach(&alias).await,
                 MilvusDdl::CreateMilvusTable {
                     name,
@@ -375,7 +599,10 @@ impl MilvusSqlEngine {
             }
         }
 
-        // 2. Native SQL index pushdown (Knowhere ANN / Tantivy BM25 / Hybrid RRF / Live ANN)
+        // 2. Ensure any referenced lazy storage tables (`<alias>.<table>`) are resolved before index pushdown
+        self.ensure_lazy_tables_for_sql(trimmed).await;
+
+        // 3. Native SQL index pushdown (Knowhere ANN / Tantivy BM25 / Hybrid RRF / Live ANN)
         let tables_snapshot = self.tables.read().await.clone();
         let live_snapshot = self.live_tables.read().await.clone();
         if let Some(batches) =
@@ -384,9 +611,48 @@ impl MilvusSqlEngine {
             return Ok(batches);
         }
 
-        // 3. General DataFusion 53 SQL
+        // 4. General DataFusion 53 SQL
         let df = self.ctx.sql(trimmed).await?;
         df.collect().await
+    }
+
+    /// Scan `sql` for `<alias>.<table>` identifiers matching mounted lazy storage roots
+    /// and resolve them on demand so AST index pushdown immediately sees them.
+    async fn ensure_lazy_tables_for_sql(&self, sql: &str) {
+        let mounts: Vec<(String, Arc<LazyStorageSchemaProvider>)> = self
+            .storage_mounts
+            .read()
+            .await
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect();
+        if mounts.is_empty() {
+            return;
+        }
+        let lower = sql.to_ascii_lowercase();
+        for (alias, mount) in mounts {
+            let needle = format!("{alias}.");
+            let mut search_from = 0;
+            while let Some(pos) = lower[search_from..].find(&needle) {
+                let abs_pos = search_from + pos;
+                // Ensure `alias` is not part of a longer identifier
+                let prev_ok = abs_pos == 0
+                    || !lower.as_bytes()[abs_pos - 1].is_ascii_alphanumeric()
+                        && lower.as_bytes()[abs_pos - 1] != b'_';
+                let start_tbl = abs_pos + needle.len();
+                if prev_ok && start_tbl < lower.len() {
+                    let rest = &sql[start_tbl..];
+                    let tbl_name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !tbl_name.is_empty() {
+                        let _ = mount.resolve_table(&tbl_name).await;
+                    }
+                }
+                search_from = start_tbl;
+            }
+        }
     }
 
     /// Execute a multi-statement SQL script (separated by `;`), returning the last
@@ -487,6 +753,10 @@ impl MilvusSqlEngine {
 
     /// Mount an entire Milvus 3.0 storage root (`s3://<bucket>/<rootPath>` or local path)
     /// directly as a DataFusion schema `<alias>` — ZERO Snapshot created!
+    ///
+    /// Registers a [`LazyStorageSchemaProvider`] supporting `REFRESH STORAGE <alias>`,
+    /// TTL auto-refresh, and idle eviction. When `LAZY = true`, zero segment manifests
+    /// are opened at mount time (tables open lazily on first query).
     async fn exec_attach_storage(
         &self,
         uri: &str,
@@ -501,26 +771,39 @@ impl MilvusSqlEngine {
                 .with_token(cfg.token.clone())
         });
 
-        let discovered = StorageRootResolver::list_collections_with_etcd(
-            uri,
-            &cfg.storage_options,
-            etcd_meta.as_ref(),
-            milvus_meta.as_ref(),
-        )
-        .await
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let include_dropped = options
+            .get("include_dropped")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+            .unwrap_or(false);
+        let lazy = options
+            .get("lazy")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+            .unwrap_or(false);
+        let ttl_secs = options
+            .get("metadata_ttl_secs")
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(self.metadata_ttl);
+
+        let provider = Arc::new(LazyStorageSchemaProvider::new(
+            alias.to_string(),
+            uri.to_string(),
+            cfg,
+            etcd_meta,
+            milvus_meta,
+            include_dropped,
+            ttl_secs,
+            Arc::clone(&self.tables),
+            Arc::clone(&self.metrics),
+        ));
+
+        let discovered = provider.refresh_directory().await?;
 
         let catalog = self.ctx.catalog("datafusion").ok_or_else(|| {
             DataFusionError::Internal("default datafusion catalog missing".into())
         })?;
-        let schema_provider: Arc<dyn SchemaProvider> = match catalog.schema(alias) {
-            Some(existing) => existing,
-            None => {
-                let mem = Arc::new(MemorySchemaProvider::new());
-                catalog.register_schema(alias, Arc::clone(&mem) as Arc<dyn SchemaProvider>)?;
-                mem
-            }
-        };
+        let _ = catalog.deregister_schema(alias, true);
+        catalog.register_schema(alias, Arc::clone(&provider) as Arc<dyn SchemaProvider>)?;
 
         let mut col_ids = Vec::with_capacity(discovered.len());
         let mut table_names = Vec::with_capacity(discovered.len());
@@ -528,67 +811,25 @@ impl MilvusSqlEngine {
         let mut delta_counts = Vec::with_capacity(discovered.len());
         let mut schema_sources = Vec::with_capacity(discovered.len());
 
-        let include_dropped = options
-            .get("include_dropped")
-            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
-            .unwrap_or(false);
-
         for item in &discovered {
-            // When connected to Milvus/etcd metadata, skip orphaned dropped collections awaiting GC
-            // unless explicitly requested via `include_dropped = true`.
-            if (milvus_meta.is_some() || etcd_meta.is_some())
-                && !include_dropped
-                && !matches!(item.schema_source, "milvus_metadata" | "etcd_metadata")
-            {
-                continue;
+            let qualified = format!("{alias}.{}", item.collection_name);
+            if !lazy {
+                // Eagerly open segments when LAZY = false (interactive default)
+                if provider.resolve_table(&item.collection_name).await.is_err() {
+                    continue;
+                }
             }
-            let (client, snapshot) = match StorageRootResolver::resolve_collection_with_etcd(
-                uri,
-                StorageCollectionTarget::ById(item.collection_id),
-                &cfg.storage_options,
-                etcd_meta.as_ref(),
-                milvus_meta.as_ref(),
-            )
-            .await
-            {
-                Ok(pair) => pair,
-                Err(_) => continue,
-            };
-
-            let tbl_short = item.collection_name.clone();
-            let qualified = format!("{alias}.{tbl_short}");
-            let provider = match MilvusTableProvider::from_resolved_snapshot(
-                qualified.clone(),
-                uri.to_string(),
-                &client,
-                &snapshot,
-                cfg.pk_column.clone(),
-                cfg.ts_column.clone(),
-                cfg.apply_deletes,
-                cfg.include_system,
-            )
-            .await
-            {
-                Ok(p) => Arc::new(p),
-                Err(_) => continue,
-            };
-
-            let _ = schema_provider.deregister_table(&tbl_short);
-            schema_provider.register_table(
-                tbl_short,
-                Arc::clone(&provider) as Arc<dyn TableProvider>,
-            )?;
-            self.tables
-                .write()
-                .await
-                .insert(qualified.to_ascii_lowercase(), provider);
-
             col_ids.push(item.collection_id);
             table_names.push(qualified);
             seg_counts.push(item.segment_count as i64);
             delta_counts.push(item.delta_log_count as i64);
             schema_sources.push(item.schema_source);
         }
+
+        self.storage_mounts
+            .write()
+            .await
+            .insert(alias.to_ascii_lowercase(), provider);
 
         let out_schema = Arc::new(Schema::new(vec![
             Field::new("table_name", DataType::Utf8, false),
@@ -610,9 +851,125 @@ impl MilvusSqlEngine {
         Ok(vec![batch])
     }
 
+    /// `REFRESH STORAGE [<alias>]` — re-syncs collection directory & active segments from etcd/S3.
+    async fn exec_refresh_storage(&self, alias: Option<&str>) -> DfResult<Vec<RecordBatch>> {
+        let targets: Vec<(String, Arc<LazyStorageSchemaProvider>)> = {
+            let guard = self.storage_mounts.read().await;
+            match alias {
+                Some(a) => {
+                    let key = a.to_ascii_lowercase();
+                    match guard.get(&key) {
+                        Some(m) => vec![(a.to_string(), Arc::clone(m))],
+                        None => {
+                            return Err(DataFusionError::Plan(format!(
+                                "storage mount {a:?} not found"
+                            )));
+                        }
+                    }
+                }
+                None => guard
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                    .collect(),
+            }
+        };
+
+        let mut aliases = Vec::with_capacity(targets.len());
+        let mut discovered_counts = Vec::with_capacity(targets.len());
+        let mut refreshed_counts = Vec::with_capacity(targets.len());
+        let mut elapsed_ms_vec = Vec::with_capacity(targets.len());
+
+        for (a, mount) in targets {
+            let t0 = Instant::now();
+            let summary = mount.refresh_catalog().await?;
+            aliases.push(a);
+            discovered_counts.push(summary.collections_discovered as i64);
+            refreshed_counts.push(summary.tables_refreshed as i64);
+            elapsed_ms_vec.push(t0.elapsed().as_millis() as i64);
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("alias", DataType::Utf8, false),
+            Field::new("collections_discovered", DataType::Int64, false),
+            Field::new("tables_refreshed", DataType::Int64, false),
+            Field::new("elapsed_ms", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(aliases)),
+                Arc::new(Int64Array::from(discovered_counts)),
+                Arc::new(Int64Array::from(refreshed_counts)),
+                Arc::new(Int64Array::from(elapsed_ms_vec)),
+            ],
+        )?;
+        Ok(vec![batch])
+    }
+
+    /// `WARMUP TABLE <name> [COLUMNS (c1, c2)]` — lazily opens the table and proactively
+    /// pulls published Knowhere vector & Tantivy text/inverted indexes into L2 `t4` NVMe + L1 RAM.
+    async fn exec_warmup_table(
+        &self,
+        name: &str,
+        columns: Option<Vec<String>>,
+    ) -> DfResult<Vec<RecordBatch>> {
+        let t0 = Instant::now();
+        let key = name.to_ascii_lowercase();
+
+        // Trigger lazy load if table is inside a mounted storage root
+        if let Some((alias, tbl)) = name.split_once('.') {
+            let mount = self
+                .storage_mounts
+                .read()
+                .await
+                .get(&alias.to_ascii_lowercase())
+                .cloned();
+            if let Some(m) = mount {
+                let _ = m.resolve_table(tbl).await?;
+            }
+        }
+
+        let provider = self
+            .tables
+            .read()
+            .await
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| {
+                DataFusionError::Plan(format!(
+                    "WARMUP TABLE: storage table {name:?} not found (attach storage or create external table first)"
+                ))
+            })?;
+
+        let cols_slice = columns.as_deref();
+        let vec_warmed = warmup_segment_vector_indexes(&provider.segments, cols_slice).await;
+        let txt_warmed = warmup_segment_text_indexes(&provider.segments, cols_slice).await;
+        self.metrics.warmups_total.fetch_add(1, Ordering::Relaxed);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("table_name", DataType::Utf8, false),
+            Field::new("segments_warmed", DataType::Int64, false),
+            Field::new("vector_indexes_warmed", DataType::Int64, false),
+            Field::new("text_indexes_warmed", DataType::Int64, false),
+            Field::new("elapsed_ms", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![name])),
+                Arc::new(Int64Array::from(vec![provider.segments.len() as i64])),
+                Arc::new(Int64Array::from(vec![vec_warmed as i64])),
+                Arc::new(Int64Array::from(vec![txt_warmed as i64])),
+                Arc::new(Int64Array::from(vec![t0.elapsed().as_millis() as i64])),
+            ],
+        )?;
+        Ok(vec![batch])
+    }
+
     async fn exec_detach(&self, alias: &str) -> DfResult<Vec<RecordBatch>> {
         let key = alias.to_ascii_lowercase();
         let removed_cat = self.catalogs.write().await.remove(&key).is_some();
+        let removed_mount = self.storage_mounts.write().await.remove(&key).is_some();
         let prefix = format!("{key}.");
         let before_snap = self.tables.read().await.len();
         self.tables
@@ -635,7 +992,9 @@ impl MilvusSqlEngine {
             schema,
             vec![
                 Arc::new(StringArray::from(vec![alias])),
-                Arc::new(BooleanArray::from(vec![removed_cat || removed_snap])),
+                Arc::new(BooleanArray::from(vec![
+                    removed_cat || removed_mount || removed_snap,
+                ])),
             ],
         )?;
         Ok(vec![batch])
@@ -1023,5 +1382,117 @@ mod tests {
 
         let _ = engine.execute_sql("DROP ANALYZER IF EXISTS flight_cn").await;
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn serverless_read_only_auth_metrics_and_admin_http() {
+        use crate::config::EngineConfig;
+        use crate::flight_sql::FlightServerOptions;
+        use tonic::metadata::{MetadataMap, MetadataValue};
+
+        // 1. DDL parsing for REFRESH STORAGE and WARMUP TABLE
+        assert!(matches!(
+            try_parse_milvus_ddl("REFRESH STORAGE lake").unwrap(),
+            Some(MilvusDdl::RefreshStorage { alias: Some(ref a) }) if a == "lake"
+        ));
+        assert!(matches!(
+            try_parse_milvus_ddl("REFRESH STORAGE").unwrap(),
+            Some(MilvusDdl::RefreshStorage { alias: None })
+        ));
+        assert!(matches!(
+            try_parse_milvus_ddl("WARMUP TABLE lake.docs COLUMNS (embedding, body)").unwrap(),
+            Some(MilvusDdl::WarmupTable { ref name, columns: Some(ref cols) })
+                if name == "lake.docs" && cols == &vec!["embedding".to_string(), "body".to_string()]
+        ));
+
+        // 2. Read-only mode + FairSpillPool memory budget + concurrency + metrics
+        let engine = Arc::new(
+            MilvusSqlEngine::with_config(EngineConfig {
+                read_only: true,
+                max_memory_mb: 256,
+                max_concurrent_queries: 8,
+                query_timeout_secs: 15,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let ok = engine.execute_sql("SELECT 1 + 1 AS two").await.unwrap();
+        assert_eq!(ok[0].num_rows(), 1);
+        let write_err = engine
+            .execute_sql("INSERT INTO lake.docs (id) VALUES (1)")
+            .await
+            .unwrap_err();
+        assert!(
+            write_err.to_string().contains("read-only"),
+            "unexpected error: {write_err}"
+        );
+
+        let prom = engine.metrics().render_prometheus(0, 0);
+        assert!(prom.contains("milvus_sql_queries_total{status=\"ok\"} 1"), "{prom}");
+        assert!(prom.contains("milvus_sql_queries_total{status=\"error\"} 1"), "{prom}");
+
+        // 3. Flight SQL Bearer + Basic auth verification
+        let auth = FlightServerOptions {
+            auth_token: Some("s3cr3t".into()),
+            basic_auth_user: Some("analyst".into()),
+            basic_auth_password: Some("pass123".into()),
+            ..Default::default()
+        };
+        assert!(auth.authorize(&MetadataMap::new()).is_err());
+
+        let mut bad = MetadataMap::new();
+        bad.insert("authorization", MetadataValue::from_static("Bearer wrong"));
+        assert!(auth.authorize(&bad).is_err());
+
+        let mut good_bearer = MetadataMap::new();
+        good_bearer.insert("authorization", MetadataValue::from_static("Bearer s3cr3t"));
+        assert!(auth.authorize(&good_bearer).is_ok());
+
+        let mut good_basic = MetadataMap::new();
+        good_basic.insert(
+            "authorization",
+            MetadataValue::from_static("Basic YW5hbHlzdDpwYXNzMTIz"),
+        );
+        assert!(auth.authorize(&good_basic).is_ok());
+
+        // 4. Admin HTTP server (/healthz, /readyz, /metrics)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let eng_admin = Arc::clone(&engine);
+        let admin_task = tokio::spawn(async move {
+            let _ = crate::admin::serve_admin_http(eng_admin, admin_addr).await;
+        });
+
+        async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = loop {
+                match tokio::net::TcpStream::connect(addr).await {
+                    Ok(s) => break s,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                }
+            };
+            let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = String::new();
+            stream.read_to_string(&mut buf).await.unwrap();
+            buf
+        }
+
+        let health = http_get(admin_addr, "/healthz").await;
+        assert!(health.contains("200 OK") && health.contains("\"ok\""), "{health}");
+
+        let ready = http_get(admin_addr, "/readyz").await;
+        assert!(ready.contains("200 OK") && ready.contains("\"ready\""), "{ready}");
+
+        let metrics_txt = http_get(admin_addr, "/metrics").await;
+        assert!(
+            metrics_txt.contains("200 OK")
+                && metrics_txt.contains("milvus_sql_queries_total{status=\"ok\"} 1"),
+            "{metrics_txt}"
+        );
+
+        admin_task.abort();
     }
 }

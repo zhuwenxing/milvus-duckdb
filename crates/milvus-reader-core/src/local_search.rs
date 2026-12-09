@@ -106,6 +106,35 @@ pub fn clear_local_index_cache() {
     }
 }
 
+/// Proactively warm Knowhere vector indexes for `segments` into L2 `t4` NVMe and L1 RAM LRU.
+/// Returns the number of segment vector indexes warmed.
+pub async fn warmup_segment_vector_indexes(
+    segments: &[TwoPhaseSegmentReader],
+    filter_columns: Option<&[String]>,
+) -> usize {
+    let mut warmed = 0usize;
+    for seg in segments {
+        for field in seg.schema().fields() {
+            let col = field.name();
+            if let Some(cols) = filter_columns
+                && !cols.iter().any(|c| c.eq_ignore_ascii_case(col))
+            {
+                continue;
+            }
+            let phys = seg.physical_column_name(col);
+            let field_id = seg.logical_field(col).map(|f| f.field_id);
+            if let Some(idx_info) = seg.manifest().find_vector_index(col, Some(&phys), field_id) {
+                let dtype = infer_vector_dtype(seg, col, KnowhereDType::Fp32)
+                    .unwrap_or(KnowhereDType::Fp32);
+                if load_or_get_cached_index(seg, idx_info, dtype).await.is_ok() {
+                    warmed += 1;
+                }
+            }
+        }
+    }
+    warmed
+}
+
 pub(crate) fn default_disk_cache_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("MILVUS_DUCKDB_CACHE_DIR")
         && !dir.is_empty()

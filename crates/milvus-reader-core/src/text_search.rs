@@ -96,6 +96,41 @@ pub fn clear_tantivy_index_cache() {
     }
 }
 
+/// Proactively warm Tantivy V7 text (`_stats/text_index.*`) and scalar `INVERTED`/`NGRAM`
+/// indexes into L2 `t4` NVMe and L1 RAM LRU. Returns the number of unique Tantivy indexes warmed.
+pub async fn warmup_segment_text_indexes(
+    segments: &[TwoPhaseSegmentReader],
+    filter_columns: Option<&[String]>,
+) -> usize {
+    let mut warmed = 0usize;
+    let mut seen_keys = std::collections::HashSet::new();
+    for seg in segments {
+        for field in seg.schema().fields() {
+            let col = field.name();
+            if let Some(cols) = filter_columns
+                && !cols.iter().any(|c| c.eq_ignore_ascii_case(col))
+            {
+                continue;
+            }
+            let phys = seg.physical_column_name(col);
+            let field_id = seg.logical_field(col).map(|f| f.field_id);
+            if let Some(loc) = seg.manifest().find_text_index(col, Some(&phys), field_id)
+                && seen_keys.insert(loc.cache_key.clone())
+                && load_or_get_tantivy(seg, &loc).await.is_ok()
+            {
+                warmed += 1;
+            }
+            if let Some(loc) = seg.manifest().find_inverted_index(col, Some(&phys), field_id)
+                && seen_keys.insert(loc.cache_key.clone())
+                && load_or_get_tantivy(seg, &loc).await.is_ok()
+            {
+                warmed += 1;
+            }
+        }
+    }
+    warmed
+}
+
 fn tantivy_cache_root() -> PathBuf {
     #[cfg(feature = "knowhere")]
     {

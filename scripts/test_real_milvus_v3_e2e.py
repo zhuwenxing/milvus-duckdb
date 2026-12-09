@@ -638,16 +638,19 @@ def main():
                     assert int(ddb_etcd_cnt[0]["cnt"]) == total_rows - 1, ddb_etcd_cnt
                     assert int(ddb_etcd_cnt[0]["deleted_cnt"]) == 0, ddb_etcd_cnt
 
-                    # milvus-sql ATTACH STORAGE using ONLY etcd + S3 (NO MILVUS_ENDPOINT!) -> verifies Knowhere HNSW indexed search too!
+                    # milvus-sql ATTACH STORAGE with LAZY = true + WARMUP TABLE + REFRESH STORAGE using ONLY etcd + S3 (NO MILVUS_ENDPOINT!)
                     etcd_sql = f"""
                     ATTACH STORAGE '{root_uri}' AS etcd_lake (
                         ETCD_ENDPOINTS = '{etcd_ep}',
+                        LAZY = true,
                         S3_ENDPOINT = '{args.s3_endpoint}',
                         S3_REGION = '{args.s3_region}',
                         S3_ACCESS_KEY = '{args.s3_access_key}',
                         S3_SECRET_KEY = '{args.s3_secret_key}',
                         S3_ALLOW_HTTP = true
                     );
+                    WARMUP TABLE etcd_lake.{col};
+                    REFRESH STORAGE etcd_lake;
                     SELECT COUNT(*) AS etcd_cnt FROM etcd_lake.{col};
                     SELECT id, category, vector_distance(embedding, {q10_arr}) AS dist
                     FROM etcd_lake.{col}
@@ -669,7 +672,73 @@ def main():
                     assert "| 12 " in et_res.stdout, et_res.stdout
                     assert '"indexed_searches":1' in et_res.stdout or '"indexed_searches":2' in et_res.stdout, et_res.stdout
                     assert '"bruteforce_fallbacks":0' in et_res.stdout, et_res.stdout
-                    print("[PASS] Direct etcd MetaStore + S3 Read verified 100% live (ZERO Proxy, ZERO Snapshot, Knowhere HNSW + Tantivy BM25 indexed)!")
+                    assert '"cache_hits":1' in et_res.stdout or '"cache_hits":2' in et_res.stdout, et_res.stdout
+
+                    # Also verify declarative server.toml + HTTP /healthz, /readyz, Prometheus /metrics!
+                    toml_path = "/tmp/live_milvus_sql_server.toml"
+                    with open(toml_path, "w") as tf:
+                        tf.write(f"""
+[server]
+listen = "127.0.0.1:15051"
+admin_listen = "127.0.0.1:19091"
+read_only = true
+auth_token = "live-test-token"
+audit_log = true
+
+[limits]
+max_memory_mb = 512
+max_concurrent_queries = 16
+query_timeout_secs = 60
+
+[cache]
+metadata_ttl_secs = 30
+lazy_table_evict_secs = 300
+background_sweep_secs = 60
+
+[[storage]]
+alias = "lake"
+uri = "{root_uri}"
+etcd_endpoints = "{etcd_ep}"
+lazy = true
+warmup_tables = ["{col}"]
+s3_endpoint = "{args.s3_endpoint}"
+s3_region = "{args.s3_region}"
+s3_access_key = "{args.s3_access_key}"
+s3_secret_key = "{args.s3_secret_key}"
+s3_allow_http = true
+""")
+                    srv = subprocess.Popen(
+                        [milvus_sql_bin, "serve", "--config", toml_path],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    try:
+                        ready_body = None
+                        for _ in range(40):
+                            try:
+                                with urllib.request.urlopen("http://127.0.0.1:19091/readyz", timeout=2) as r:
+                                    body = r.read().decode()
+                                    if '"ready"' in body:
+                                        ready_body = body
+                                        break
+                            except Exception:
+                                time.sleep(0.25)
+                        assert ready_body is not None, f"server /readyz never became ready; poll={srv.poll()}"
+                        print("  Server /readyz:", ready_body.strip())
+                        with urllib.request.urlopen("http://127.0.0.1:19091/metrics", timeout=3) as r:
+                            metrics_body = r.read().decode()
+                        assert "milvus_sql_storage_mounts 1" in metrics_body, metrics_body
+                        assert "milvus_sql_warmups_total 1" in metrics_body, metrics_body
+                        assert "milvus_t4_remote_reads_total" in metrics_body, metrics_body
+                        print("  Server /metrics verified (storage_mounts=1, warmups_total=1, t4 & knowhere metrics exported)!")
+                    finally:
+                        srv.terminate()
+                        try:
+                            srv.wait(timeout=5)
+                        except Exception:
+                            srv.kill()
+                    print("[PASS] Direct etcd MetaStore + S3 + Serverless server.toml / LAZY / WARMUP / Prometheus verified 100% live!")
             assert int(cstats["t4_remote_reads"]) > 0, cstats
             assert int(cstats["t4_mem_hits"]) > 0, cstats
             assert int(cstats["tantivy_zero_unpack_opens"]) >= 2, cstats

@@ -48,6 +48,13 @@ pub enum MilvusDdl {
         alias: String,
         options: HashMap<String, String>,
     },
+    RefreshStorage {
+        alias: Option<String>,
+    },
+    WarmupTable {
+        name: String,
+        columns: Option<Vec<String>>,
+    },
     DetachMilvus {
         alias: String,
     },
@@ -224,6 +231,47 @@ pub fn try_parse_milvus_ddl(sql: &str) -> DfResult<Option<MilvusDdl>> {
             }
             return Ok(Some(MilvusDdl::AttachMilvus { uri, alias, options }));
         }
+    }
+
+    // 6.5 REFRESH STORAGE [<alias>]
+    if upper == "REFRESH STORAGE" || upper.starts_with("REFRESH STORAGE ") {
+        let rest = trimmed["REFRESH STORAGE".len()..].trim();
+        let alias = if rest.is_empty() {
+            None
+        } else {
+            let a = unquote_ident_or_string(rest);
+            if a.is_empty() { None } else { Some(a) }
+        };
+        return Ok(Some(MilvusDdl::RefreshStorage { alias }));
+    }
+
+    // 6.6 WARMUP TABLE <name> [COLUMNS (col1, col2)]
+    if upper.starts_with("WARMUP TABLE ") {
+        let rest = trimmed["WARMUP TABLE ".len()..].trim();
+        let rest_upper = rest.to_ascii_uppercase();
+        let (name_raw, columns) = if let Some(idx) = rest_upper.find(" COLUMNS") {
+            let tbl = rest[..idx].trim();
+            let after_kw = rest[idx + " COLUMNS".len()..].trim();
+            let inner = after_kw
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(after_kw);
+            let cols: Vec<String> = inner
+                .split(',')
+                .map(|c| unquote_ident_or_string(c.trim()))
+                .filter(|c| !c.is_empty())
+                .collect();
+            (tbl, if cols.is_empty() { None } else { Some(cols) })
+        } else {
+            (rest, None)
+        };
+        let name = unquote_ident_or_string(name_raw);
+        if name.is_empty() {
+            return Err(DataFusionError::Plan(
+                "WARMUP TABLE requires a table name".into(),
+            ));
+        }
+        return Ok(Some(MilvusDdl::WarmupTable { name, columns }));
     }
 
     // 7. DETACH <alias>
