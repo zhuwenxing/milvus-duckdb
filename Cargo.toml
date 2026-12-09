@@ -59,7 +59,7 @@ regex = "1"
 # Object storage, manifest & async runtime
 object_store = { version = "0.13", features = ["aws", "gcp", "azure", "http"] }
 t4 = { version = "0.3.2", default-features = false }
-apache-avro = "0.17"
+apache-avro = "0.23"
 async-stream = "0.3"
 async-trait = "0.1"
 base64 = "0.22"
