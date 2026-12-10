@@ -43,28 +43,37 @@ fn print_usage() {
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
-    if args.is_empty() {
+    let mut timing = std::env::var("MILVUS_SQL_TIMING")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+    let mut rest = args.as_slice();
+    if rest.first().map(String::as_str) == Some("--timing") {
+        timing = true;
+        rest = &rest[1..];
+    }
+
+    if rest.is_empty() {
         let engine = Arc::new(MilvusSqlEngine::new());
         return run_repl(&engine).await;
     }
 
-    match args[0].as_str() {
+    match rest[0].as_str() {
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
         }
         "-c" | "--command" => {
             let engine = Arc::new(MilvusSqlEngine::new());
-            let sql = args.get(1).ok_or("missing SQL string after -c")?;
-            run_script(&engine, sql).await
+            let sql = rest.get(1).ok_or("missing SQL string after -c")?;
+            run_script(&engine, sql, timing).await
         }
         "-f" | "--file" => {
             let engine = Arc::new(MilvusSqlEngine::new());
-            let path = args.get(1).ok_or("missing file path after -f")?;
+            let path = rest.get(1).ok_or("missing file path after -f")?;
             let sql = std::fs::read_to_string(path)?;
-            run_script(&engine, &sql).await
+            run_script(&engine, &sql, timing).await
         }
-        "serve" => run_serve(&args[1..]).await,
+        "serve" => run_serve(&rest[1..]).await,
         other => {
             eprintln!("unknown argument: {other}");
             print_usage();
@@ -185,7 +194,7 @@ async fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Se
         engine.apply_server_config(&cfg).await?;
     }
     if let Some(script) = init_sql {
-        run_script(&engine, &script).await?;
+        run_script(&engine, &script, false).await?;
     }
 
     // Spawn background metadata refresh + idle lazy table eviction
@@ -216,14 +225,34 @@ async fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error + Se
 async fn run_script(
     engine: &MilvusSqlEngine,
     script: &str,
+    timing: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    for stmt in split_sql_statements(script) {
+    for (idx, stmt) in split_sql_statements(script).into_iter().enumerate() {
+        let t0 = std::time::Instant::now();
         let batches = engine.execute_sql(&stmt).await?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+        if timing {
+            eprintln!("[timing] stmt_idx={idx} elapsed_ms={elapsed_ms:.3} rows={rows}");
+        }
         if !batches.is_empty() {
             println!("{}", pretty_format_batches(&batches)?);
         }
     }
+    if timing && let Some(kb) = read_linux_vm_hwm_kb() {
+        eprintln!("[timing] peak_rss_kb={kb}");
+    }
     Ok(())
+}
+
+fn read_linux_vm_hwm_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
 }
 
 async fn run_repl(

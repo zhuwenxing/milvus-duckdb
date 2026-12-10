@@ -15,6 +15,7 @@ use arrow_array::{
     Float32Array, LargeBinaryArray, RecordBatch, StringArray, UInt32Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use futures::future::try_join_all;
 use milvus_knowhere::{
     KnowhereBinarySet, KnowhereDType, KnowhereIndex, VectorBuffer, bruteforce_search,
 };
@@ -252,215 +253,234 @@ pub async fn search_segments_local_hits(
         ));
     }
 
-    let mut effective_metric: Option<String> = req.metric_type.clone();
-    let mut all_hits: Vec<LocalVectorHit> = Vec::new();
-
-    for (seg_idx, seg) in segments.iter().enumerate() {
-        if seg.total_rows() == 0 {
-            continue;
-        }
-        let scan_opts = SegmentScanOptions {
-            projection: None,
-            filter: req.filter.clone(),
-            apply_deletes: req.apply_deletes,
-            pk_column: req.pk_column.clone(),
-            ts_column: req.ts_column.clone(),
-            batch_size: 2048,
-        };
-        let surviving = seg.compute_surviving_rows(&scan_opts).await?;
-        if let Some(ref rows) = surviving
-            && rows.is_empty()
-        {
-            continue;
-        }
-
-        let phys_vec = seg.physical_column_name(&req.vector_column);
-        let field_id = seg.logical_field(&req.vector_column).map(|f| f.field_id);
-        let manifest_idx = if req.use_index {
-            seg.manifest()
-                .find_vector_index(&req.vector_column, Some(&phys_vec), field_id)
-        } else {
-            None
-        };
-
-        let seg_hits = if let Some(idx_info) = manifest_idx {
-            let expected_dtype = infer_vector_dtype(seg, &req.vector_column, req.query.dtype())?;
-            if expected_dtype != req.query.dtype() {
-                return Err(Error::InvalidArgument(format!(
-                    "query vector dtype {:?} does not match column {:?} dtype {:?}",
-                    req.query.dtype(),
-                    req.vector_column,
-                    expected_dtype
-                )));
+    let seg_futs = segments
+        .iter()
+        .enumerate()
+        .map(|(seg_idx, seg)| async move {
+            if seg.total_rows() == 0 {
+                return Ok::<(Option<String>, Vec<LocalVectorHit>), Error>((None, Vec::new()));
+            }
+            let scan_opts = SegmentScanOptions {
+                projection: None,
+                filter: req.filter.clone(),
+                apply_deletes: req.apply_deletes,
+                pk_column: req.pk_column.clone(),
+                ts_column: req.ts_column.clone(),
+                batch_size: 2048,
+            };
+            let surviving = seg.compute_surviving_rows(&scan_opts).await?;
+            if let Some(ref rows) = surviving
+                && rows.is_empty()
+            {
+                return Ok((None, Vec::new()));
             }
 
-            let total_rows = seg.total_rows() as usize;
-            let logical_excluded = surviving
-                .as_ref()
-                .map(|rows| build_exclusion_bitset(total_rows, rows));
-
-            // 2-RTT Cold IVF Range-Read fast path (Turbopuffer-style):
-            // Reads ONLY header + centroids (cached in L1) + top `nprobe` inverted lists
-            // via parallel Range GETs through `spiraldb/t4`, avoiding full-index downloads.
-            let cold_ivf_hits = if is_cold_ivf_enabled()
-                && is_cold_ivf_candidate(&idx_info.index_type, expected_dtype)
-                && let Some(query_f32) = req.query.as_f32_slice()
-            {
-                match ColdIvfIndex::open_cached(seg.client(), &seg.manifest().base_path, idx_info)
-                    .await
-                {
-                    Ok(cold) => {
-                        let nprobe = extract_nprobe_from_params(req.search_params_json.as_deref());
-                        let refine_k =
-                            extract_refine_k_from_params(req.search_params_json.as_deref());
-                        match cold
-                            .search(
-                                seg.client(),
-                                query_f32,
-                                req.top_k,
-                                nprobe,
-                                refine_k,
-                                logical_excluded.as_deref(),
-                            )
-                            .await
-                        {
-                            Ok(pairs) => {
-                                if effective_metric.is_none() {
-                                    effective_metric = Some(
-                                        req.metric_type
-                                            .clone()
-                                            .unwrap_or_else(|| cold.metric_type().to_string())
-                                            .to_ascii_uppercase(),
-                                    );
-                                }
-                                INDEXED_SEARCHES.fetch_add(1, Ordering::Relaxed);
-                                let label = cold.index_type_label().to_string();
-                                Some(
-                                    pairs
-                                        .into_iter()
-                                        .map(|(logical_row, distance)| LocalVectorHit {
-                                            segment_idx: seg_idx,
-                                            logical_row,
-                                            distance,
-                                            index_used: label.clone(),
-                                        })
-                                        .collect::<Vec<_>>(),
-                                )
-                            }
-                            Err(_) => None,
-                        }
-                    }
-                    Err(_) => None,
-                }
+            let phys_vec = seg.physical_column_name(&req.vector_column);
+            let field_id = seg.logical_field(&req.vector_column).map(|f| f.field_id);
+            let manifest_idx = if req.use_index {
+                seg.manifest()
+                    .find_vector_index(&req.vector_column, Some(&phys_vec), field_id)
             } else {
                 None
             };
 
-            if let Some(hits) = cold_ivf_hits {
-                hits
+            let mut seg_metric: Option<String> = req.metric_type.clone();
+            let seg_hits = if let Some(idx_info) = manifest_idx {
+                let expected_dtype =
+                    infer_vector_dtype(seg, &req.vector_column, req.query.dtype())?;
+                if expected_dtype != req.query.dtype() {
+                    return Err(Error::InvalidArgument(format!(
+                        "query vector dtype {:?} does not match column {:?} dtype {:?}",
+                        req.query.dtype(),
+                        req.vector_column,
+                        expected_dtype
+                    )));
+                }
+
+                let total_rows = seg.total_rows() as usize;
+                let logical_excluded = surviving
+                    .as_ref()
+                    .map(|rows| build_exclusion_bitset(total_rows, rows));
+
+                // 2-RTT / 3-RTT Cold IVF Range-Read fast path (Turbopuffer / Lakebase-style):
+                // Reads ONLY header + centroids (cached in L1) + top `nprobe` inverted lists
+                // (+ optional coalesced refine candidates) via parallel Range GETs through `t4`.
+                let cold_ivf_hits = if is_cold_ivf_enabled()
+                    && is_cold_ivf_candidate(&idx_info.index_type, expected_dtype)
+                    && let Some(query_f32) = req.query.as_f32_slice()
+                {
+                    match ColdIvfIndex::open_cached(
+                        seg.client(),
+                        &seg.manifest().base_path,
+                        idx_info,
+                    )
+                    .await
+                    {
+                        Ok(cold) => {
+                            let nprobe =
+                                extract_nprobe_from_params(req.search_params_json.as_deref());
+                            let refine_k =
+                                extract_refine_k_from_params(req.search_params_json.as_deref());
+                            match cold
+                                .search(
+                                    seg.client(),
+                                    query_f32,
+                                    req.top_k,
+                                    nprobe,
+                                    refine_k,
+                                    logical_excluded.as_deref(),
+                                )
+                                .await
+                            {
+                                Ok(pairs) => {
+                                    if seg_metric.is_none() {
+                                        seg_metric = Some(
+                                            req.metric_type
+                                                .clone()
+                                                .unwrap_or_else(|| cold.metric_type().to_string())
+                                                .to_ascii_uppercase(),
+                                        );
+                                    }
+                                    INDEXED_SEARCHES.fetch_add(1, Ordering::Relaxed);
+                                    let label = cold.index_type_label().to_string();
+                                    Some(
+                                        pairs
+                                            .into_iter()
+                                            .map(|(logical_row, distance)| LocalVectorHit {
+                                                segment_idx: seg_idx,
+                                                logical_row,
+                                                distance,
+                                                index_used: label.clone(),
+                                            })
+                                            .collect::<Vec<_>>(),
+                                    )
+                                }
+                                Err(_) => None,
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(hits) = cold_ivf_hits {
+                    hits
+                } else {
+                    let cached = load_or_get_cached_index(seg, idx_info, expected_dtype).await?;
+                    let metric = req
+                        .metric_type
+                        .as_deref()
+                        .or(cached.metric_type.as_deref())
+                        .unwrap_or_else(|| default_metric_for_dtype(expected_dtype))
+                        .to_ascii_uppercase();
+                    if seg_metric.is_none() {
+                        seg_metric = Some(metric.clone());
+                    }
+
+                    let search_json = build_search_params_json(
+                        &cached.index_type,
+                        &metric,
+                        req.top_k,
+                        req.search_params_json.as_deref(),
+                    )?;
+
+                    let (phys_bitset_owned, phys_bits) =
+                        match (&logical_excluded, &cached.nullable_map) {
+                            (Some(log_bits), Some(map)) => {
+                                let projected = map.project_excluded_bitset(log_bits);
+                                let bits = map.physical_rows() as i64;
+                                (Some(projected), bits)
+                            }
+                            (Some(log_bits), None) => (Some(log_bits.clone()), total_rows as i64),
+                            (None, _) => (None, 0),
+                        };
+
+                    let bitset_arg = phys_bitset_owned.as_deref().map(|bytes| (bytes, phys_bits));
+
+                    let res =
+                        cached
+                            .index
+                            .search(&req.query, bitset_arg, req.top_k, &search_json)?;
+                    INDEXED_SEARCHES.fetch_add(1, Ordering::Relaxed);
+
+                    let label = cached.index_type.clone();
+                    res.hits_for_query(0)
+                        .into_iter()
+                        .filter_map(|(id, distance)| {
+                            let logical_row = match &cached.nullable_map {
+                                Some(map) => map.to_logical(id)? as u64,
+                                None => u64::try_from(id).ok()?,
+                            };
+                            Some(LocalVectorHit {
+                                segment_idx: seg_idx,
+                                logical_row,
+                                distance,
+                                index_used: label.clone(),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                }
             } else {
-                let cached = load_or_get_cached_index(seg, idx_info, expected_dtype).await?;
                 let metric = req
                     .metric_type
                     .as_deref()
-                    .or(cached.metric_type.as_deref())
-                    .unwrap_or_else(|| default_metric_for_dtype(expected_dtype))
+                    .unwrap_or_else(|| default_metric_for_dtype(req.query.dtype()))
                     .to_ascii_uppercase();
-                if effective_metric.is_none() {
-                    effective_metric = Some(metric.clone());
+                if seg_metric.is_none() {
+                    seg_metric = Some(metric.clone());
                 }
 
-                let search_json = build_search_params_json(
-                    &cached.index_type,
-                    &metric,
-                    req.top_k,
-                    req.search_params_json.as_deref(),
+                let target_rows: Vec<u64> = match surviving {
+                    Some(rows) => rows,
+                    None => (0..seg.total_rows()).collect(),
+                };
+                let vec_batch = seg
+                    .materialize_selected_rows(&[req.vector_column.clone()], &target_rows)
+                    .await?;
+                let (base_buf, valid_row_map) = extract_vector_buffer_from_array(
+                    vec_batch.column(0),
+                    req.query.dtype(),
+                    &target_rows,
                 )?;
+                if base_buf.rows() == 0 {
+                    Vec::new()
+                } else {
+                    let bf_params = serde_json::json!({ "metric_type": metric }).to_string();
+                    let k = req.top_k.min(base_buf.rows());
+                    let res = bruteforce_search(&base_buf, &req.query, None, k, &bf_params)?;
+                    BRUTEFORCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
 
-                let (phys_bitset_owned, phys_bits) =
-                    match (&logical_excluded, &cached.nullable_map) {
-                        (Some(log_bits), Some(map)) => {
-                            let projected = map.project_excluded_bitset(log_bits);
-                            let bits = map.physical_rows() as i64;
-                            (Some(projected), bits)
-                        }
-                        (Some(log_bits), None) => (Some(log_bits.clone()), total_rows as i64),
-                        (None, _) => (None, 0),
-                    };
-
-                let bitset_arg = phys_bitset_owned
-                    .as_deref()
-                    .map(|bytes| (bytes, phys_bits));
-
-                let res = cached
-                    .index
-                    .search(&req.query, bitset_arg, req.top_k, &search_json)?;
-                INDEXED_SEARCHES.fetch_add(1, Ordering::Relaxed);
-
-                let label = cached.index_type.clone();
-                res.hits_for_query(0)
-                    .into_iter()
-                    .filter_map(|(id, distance)| {
-                        let logical_row = match &cached.nullable_map {
-                            Some(map) => map.to_logical(id)? as u64,
-                            None => u64::try_from(id).ok()?,
-                        };
-                        Some(LocalVectorHit {
-                            segment_idx: seg_idx,
-                            logical_row,
-                            distance,
-                            index_used: label.clone(),
+                    res.hits_for_query(0)
+                        .into_iter()
+                        .filter_map(|(pos, distance)| {
+                            let logical_row = *valid_row_map.get(usize::try_from(pos).ok()?)?;
+                            Some(LocalVectorHit {
+                                segment_idx: seg_idx,
+                                logical_row,
+                                distance,
+                                index_used: "BRUTE_FORCE".to_string(),
+                            })
                         })
-                    })
-                    .collect::<Vec<_>>()
-            }
-        } else {
-            let metric = req
-                .metric_type
-                .as_deref()
-                .unwrap_or_else(|| default_metric_for_dtype(req.query.dtype()))
-                .to_ascii_uppercase();
-            if effective_metric.is_none() {
-                effective_metric = Some(metric.clone());
-            }
-
-            let target_rows: Vec<u64> = match surviving {
-                Some(rows) => rows,
-                None => (0..seg.total_rows()).collect(),
+                        .collect()
+                }
             };
-            let vec_batch = seg
-                .materialize_selected_rows(&[req.vector_column.clone()], &target_rows)
-                .await?;
-            let (base_buf, valid_row_map) =
-                extract_vector_buffer_from_array(vec_batch.column(0), req.query.dtype(), &target_rows)?;
-            if base_buf.rows() == 0 {
-                Vec::new()
-            } else {
-                let bf_params = serde_json::json!({ "metric_type": metric }).to_string();
-                let k = req.top_k.min(base_buf.rows());
-                let res = bruteforce_search(&base_buf, &req.query, None, k, &bf_params)?;
-                BRUTEFORCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
 
-                res.hits_for_query(0)
-                    .into_iter()
-                    .filter_map(|(pos, distance)| {
-                        let logical_row = *valid_row_map.get(usize::try_from(pos).ok()?)?;
-                        Some(LocalVectorHit {
-                            segment_idx: seg_idx,
-                            logical_row,
-                            distance,
-                            index_used: "BRUTE_FORCE".to_string(),
-                        })
-                    })
-                    .collect()
-            }
-        };
+            Ok((seg_metric, seg_hits))
+        });
 
-        all_hits.extend(seg_hits);
+    let seg_results = try_join_all(seg_futs).await?;
+    let mut effective_metric: Option<String> = req.metric_type.clone();
+    let mut all_hits: Vec<LocalVectorHit> = Vec::new();
+    for (m, hits) in seg_results {
+        if effective_metric.is_none() {
+            effective_metric = m;
+        }
+        all_hits.extend(hits);
     }
 
-    let metric_upper = effective_metric
-        .unwrap_or_else(|| default_metric_for_dtype(req.query.dtype()).to_string());
+    let metric_upper =
+        effective_metric.unwrap_or_else(|| default_metric_for_dtype(req.query.dtype()).to_string());
     let larger_is_better = is_similarity_metric(&metric_upper);
     all_hits.sort_by(|a, b| {
         if larger_is_better {
@@ -636,9 +656,7 @@ async fn load_or_get_cached_index(
         let empty_bs = KnowhereBinarySet::new()?;
         let index = KnowhereIndex::create(knowhere_type, dtype, info.current_index_version)?;
         index.deserialize(&empty_bs, &load_params)?;
-        let bytes = (info.mem_size.max(info.serialized_size).max(0) as u64)
-            .max(1024 * 1024)
-            / 4;
+        let bytes = (info.mem_size.max(info.serialized_size).max(0) as u64).max(1024 * 1024) / 4;
         (
             Arc::new(CachedKnowhereIndex {
                 index,
@@ -798,9 +816,9 @@ fn build_search_params_json(
     let mut map = match user_json.map(str::trim) {
         Some(s) if !s.is_empty() => {
             let val: serde_json::Value = serde_json::from_str(s)?;
-            val.as_object()
-                .cloned()
-                .ok_or_else(|| Error::InvalidArgument("search_params must be a JSON object".into()))?
+            val.as_object().cloned().ok_or_else(|| {
+                Error::InvalidArgument("search_params must be a JSON object".into())
+            })?
         }
         _ => serde_json::Map::new(),
     };
@@ -815,6 +833,14 @@ fn build_search_params_json(
     } else if upper.starts_with("IVF") || upper == "BIN_IVF_FLAT" {
         map.entry("nprobe".to_string())
             .or_insert_with(|| serde_json::json!(16));
+        if upper == "IVF_RABITQ"
+            && let Ok(rk) = std::env::var("MILVUS_DUCKDB_COLD_IVF_REFINE_K")
+            && let Ok(v) = rk.trim().parse::<f64>()
+            && v >= 1.0
+        {
+            map.entry("refine_k".to_string())
+                .or_insert_with(|| serde_json::json!(v));
+        }
     } else if upper == "DISKANN" || upper == "AISAQ" {
         map.entry("search_list".to_string())
             .or_insert_with(|| serde_json::json!((top_k * 2).max(64)));
@@ -935,10 +961,7 @@ fn extract_vector_buffer_from_array(
 
 /// Extract contiguous non-null fixed-width byte rows from any Arrow binary array
 /// (`FixedSizeBinary`, `Binary`, `LargeBinary`, or `BinaryView`).
-fn extract_binary_rows(
-    col: &ArrayRef,
-    logical_rows: &[u64],
-) -> Result<(Vec<u8>, usize, Vec<u64>)> {
+fn extract_binary_rows(col: &ArrayRef, logical_rows: &[u64]) -> Result<(Vec<u8>, usize, Vec<u64>)> {
     let mut data = Vec::new();
     let mut map = Vec::with_capacity(logical_rows.len());
     let mut expected_len: Option<usize> = None;
@@ -1287,9 +1310,11 @@ mod tests {
         write_indexed_segment(&seg_disk, 128, 128, 16, Some("DISKANN"), &[150]).await;
         write_indexed_segment(&seg_raw, 256, 44, 16, None, &[]).await;
 
-        let client =
-            crate::io::StorageClient::open(tmp.path().to_str().unwrap(), &StorageOptions::default())
-                .unwrap();
+        let client = crate::io::StorageClient::open(
+            tmp.path().to_str().unwrap(),
+            &StorageOptions::default(),
+        )
+        .unwrap();
 
         let mut readers = Vec::new();
         for name in ["seg_hnsw", "seg_ivf", "seg_diskann", "seg_bruteforce"] {
@@ -1326,7 +1351,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let ids = batch.column(0).as_primitive::<arrow_array::types::Int64Type>();
+        let ids = batch
+            .column(0)
+            .as_primitive::<arrow_array::types::Int64Type>();
         let idx_used = batch.column(3).as_string::<i32>();
         assert_eq!(batch.num_rows(), 3);
         assert!(ids.values().iter().all(|&id| id != 10 && id % 2 == 0));

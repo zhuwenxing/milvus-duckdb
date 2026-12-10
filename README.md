@@ -228,10 +228,26 @@ docker buildx build --target verify-live \
 
 ---
 
+## Cold-Tier Benchmarks (`50,000 × 768-D`, Direct S3 + etcd)
+
+Measured directly against in-cluster Milvus 3.0 MinIO S3 + etcd MetaStore (**zero Proxy traffic, zero Snapshots, zero QueryNode RAM**, `nlist=256, nprobe=16, top_k=10`). See [**Cold-Tier Benchmarks**](docs/benchmarks.md) for full methodology, before/after hot-path optimization breakdown, and reproduction commands.
+
+| Index | Mode | Cold S3 (ms) | Hot P50 (ms) | Hot P95 (ms) | Read / Q | I/O Saved | Peak RSS | Recall@10 |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `IVF_RABITQ (1-bit + SQ8 Refine)` | **2/3-RTT Range-Read** | **385.9** | **13.79** | **43.95** | **1.18 MiB** | **97.4%** | **305.6 MiB** | **94.5%** |
+| `IVF_RABITQ (1-bit + SQ8 Refine)` | Full Knowhere Load | 425.7 | 67.39 | 97.13 | Full (45.2 MiB) | 0.0% | 379.8 MiB | 94.5% |
+| `IVF_SQ8` | **2/3-RTT Range-Read** | **332.7** | 27.32 | 60.62 | **7.39 MiB** | **80.4%** | **297.9 MiB** | **98.5%** |
+| `IVF_FLAT` | **2/3-RTT Range-Read** | **295.1** | 23.11 | 54.23 | **29.3 MiB** | **80.1%** | **389.5 MiB** | **100.0%** |
+| `IVF_FLAT` | Full Knowhere Load | 591.8 | 13.96 | 44.97 | Full (147.6 MiB) | 0.0% | 694.1 MiB | 100.0% |
+| `HNSW (M=16, efC=128)` | Full Knowhere Load | 519.9 | 10.72 | 53.01 | Full (~160 MiB) | 0.0% | 715.6 MiB | 100.0% |
+
+---
+
 ## Documentation
 
 | Document | Scope |
 | :--- | :--- |
+| [**Cold-Tier Benchmarks**](docs/benchmarks.md) | Reproducible `50K × 768-D` BulkImport benchmark comparing 2/3-RTT `IVF_FLAT`/`IVF_SQ8`/`IVF_RABITQ` vs full Knowhere & `HNSW`, plus Nibble-LUT optimization analysis |
 | [**Architecture Guide**](docs/architecture.md) | 6-crate FDAP/FDAV architecture, StorageV3/Vortex/Parquet two-phase scan, Knowhere C ABI, Tantivy V7 zero-unpack, DataFusion pushdown, tombstone & GC lease contracts |
 | [**SQL Reference**](docs/sql-reference.md) | Complete reference for both Native FDAP SQL (`milvus-sql` / Flight SQL) and DuckDB 2.0.1 Extension functions, DDL, pushdown semantics, and recipes |
 | [**BM25 Analyzers & Custom Pipelines**](docs/analyzers.md) | Built-in presets, Jieba custom dictionaries, tokenizers, 11 token filters (18 stemmers, synonyms, regex), precedence rules, and debugging |

@@ -248,6 +248,74 @@ RUN set -eux; \
       --etcd-endpoints "${ETCD_ENDPOINTS}"
 
 # ---------------------------------------------------------------------------
+# Stage: bench-build / bench-image — portable release benchmark image for K8s
+# ---------------------------------------------------------------------------
+FROM base AS bench-build
+RUN --mount=type=cache,id=milvus-duckdb-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=milvus-duckdb-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=milvus-duckdb-target,target=/app/target \
+    set -eux; \
+    cargo build --release -p milvus-sql; \
+    cargo build --release -p milvus-reader-core --example gen_bench_parquet; \
+    mkdir -p /out/knowhere; \
+    cp -a /opt/knowhere/lib/. /out/knowhere/; \
+    cp target/release/milvus-sql /out/milvus-sql; \
+    cp target/release/examples/gen_bench_parquet /out/gen_bench_parquet; \
+    patchelf --set-rpath '$ORIGIN/knowhere:/opt/knowhere/lib' /out/milvus-sql; \
+    patchelf --set-rpath '$ORIGIN/knowhere:/opt/knowhere/lib' /out/gen_bench_parquet
+
+FROM bench-build AS bench-image
+ENV LD_LIBRARY_PATH=/out/knowhere
+WORKDIR /app
+ENTRYPOINT ["python3", "-u", "/app/scripts/bench_cold_ivf.py"]
+
+# ---------------------------------------------------------------------------
+# Stage: bench-live — run release-mode 768-D Cold IVF benchmark remotely
+# ---------------------------------------------------------------------------
+FROM base AS bench-live
+ARG MILVUS_ENDPOINT
+ARG MILVUS_TOKEN=root:Milvus
+ARG S3_ENDPOINT
+ARG S3_BUCKET
+ARG S3_ACCESS_KEY=minioadmin
+ARG S3_SECRET_KEY=minioadmin
+ARG ETCD_ENDPOINTS
+ARG BENCH_ROWS=50000
+ARG BENCH_DIM=768
+ARG BENCH_NLIST=256
+ARG BENCH_NPROBE=16
+ARG BENCH_QUERIES=20
+ARG CACHE_BUST=1
+RUN --mount=type=cache,id=milvus-duckdb-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=milvus-duckdb-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=milvus-duckdb-target,target=/app/target \
+    set -eux; \
+    cargo build --release -p milvus-sql; \
+    cargo build --release -p milvus-reader-core --example gen_bench_parquet; \
+    mkdir -p /out/knowhere; \
+    cp -a /opt/knowhere/lib/. /out/knowhere/; \
+    cp target/release/milvus-sql /out/milvus-sql; \
+    cp target/release/examples/gen_bench_parquet /out/gen_bench_parquet; \
+    patchelf --set-rpath '$ORIGIN/knowhere:/opt/knowhere/lib' /out/milvus-sql; \
+    patchelf --set-rpath '$ORIGIN/knowhere:/opt/knowhere/lib' /out/gen_bench_parquet; \
+    echo "Release benchmark run ${CACHE_BUST} (${BENCH_ROWS}x${BENCH_DIM}D via BulkImport)"; \
+    python3 -u scripts/bench_cold_ivf.py \
+      --milvus-sql /out/milvus-sql \
+      --gen-parquet-bin /out/gen_bench_parquet \
+      --milvus-endpoint "${MILVUS_ENDPOINT}" \
+      --token "${MILVUS_TOKEN}" \
+      --s3-endpoint "${S3_ENDPOINT}" \
+      --s3-bucket "${S3_BUCKET}" \
+      --s3-access-key "${S3_ACCESS_KEY}" \
+      --s3-secret-key "${S3_SECRET_KEY}" \
+      --etcd-endpoints "${ETCD_ENDPOINTS}" \
+      --rows "${BENCH_ROWS}" \
+      --dim "${BENCH_DIM}" \
+      --nlist "${BENCH_NLIST}" \
+      --nprobe "${BENCH_NPROBE}" \
+      --queries "${BENCH_QUERIES}"
+
+# ---------------------------------------------------------------------------
 # Stage: runtime — minimal non-root production image for milvus-sql Flight SQL
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime

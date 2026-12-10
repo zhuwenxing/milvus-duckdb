@@ -51,7 +51,7 @@ All variables apply identically to both `milvus-sql` and `milvus.duckdb_extensio
 | `MILVUS_DUCKDB_L1_COLD_IVF_MB` | `256` | L1 LRU byte cap (MiB) for lightweight Cold IVF headers (rotation matrices + centroids + cluster/refine byte-offset tables). |
 | `MILVUS_DUCKDB_COLD_IVF` | `true` (`1`) | Enable 2-RTT / 3-RTT object-storage Range-Read fast path for FP32 `IVF_FLAT`, `IVF_SQ8`, and `IVF_RABITQ` (+ `Refine`) indexes (`0` forces full Knowhere load). |
 | `MILVUS_DUCKDB_COLD_IVF_NPROBE` | adaptive (`ceil(sqrt(nlist))`, max `32`) | Optional global `nprobe` override for Cold IVF queries when `search_params` does not specify `nprobe`. |
-| `MILVUS_DUCKDB_COLD_IVF_REFINE_K` | `max(index.k_factor, 4.0)` | Optional global `refine_k` multiplier override for 3rd-RTT `IxRF` candidate refinement when `search_params` does not specify `refine_k`. |
+| `MILVUS_DUCKDB_COLD_IVF_REFINE_K` | `max(index.k_factor, 10.0)` (1-bit RaBitQ) / `4.0` (multi-bit) | Optional global `refine_k` multiplier override for 3rd-RTT `IxRF` candidate refinement when `search_params` does not specify `refine_k`. |
 | `MILVUS_DUCKDB_L1_TANTIVY_MB` | `256` | L1 LRU byte cap (MiB) for open Tantivy V7 index handles in RAM. |
 | `MILVUS_DUCKDB_CACHE_DIR` | `/tmp/milvus-duckdb-index-cache` | Base directory for DiskANN staged local index files and default `t4` cache dir. |
 | `KNOWHERE_DIR` / `KNOWHERE_LIB_DIR` | `/opt/knowhere` | Build-time path to bundled Knowhere C ABI libraries (`libknowhere_c.so`, `libknowhere.so`). |
