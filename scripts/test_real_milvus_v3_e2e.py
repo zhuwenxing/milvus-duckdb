@@ -741,8 +741,9 @@ s3_allow_http = true
                             srv.kill()
                     print("[PASS] Direct etcd MetaStore + S3 + Serverless server.toml / LAZY / WARMUP / Prometheus verified 100% live!")
 
-                    # [11/11] Live 2-RTT Cold IVF Range-Read (IVF_FLAT + IVF_SQ8) through spiraldb/t4 (ZERO Proxy, ZERO Snapshot!)
-                    print("=== [11/11] Verifying 2-RTT Cold IVF Range-Read (IVF_FLAT L2 + IVF_SQ8 COSINE) via Direct etcd + S3! ===")
+                    # [11/11] Live 2-RTT / 3-RTT Cold IVF Range-Read (IVF_FLAT + IVF_SQ8 + IVF_RABITQ + IVF_RABITQ Refine)
+                    # via Direct etcd MetaStore + S3 (ZERO Proxy, ZERO Snapshot!)
+                    print("=== [11/11] Verifying 2-RTT / 3-RTT Cold IVF Range-Read (IVF_FLAT + IVF_SQ8 + IVF_RABITQ + Refine) via Direct etcd + S3! ===")
                     ivf_col = "duckdb_v3_cold_ivf_e2e"
                     try:
                         try:
@@ -770,6 +771,16 @@ s3_allow_http = true
                                             "dataType": "FloatVector",
                                             "elementTypeParams": {"dim": "32"},
                                         },
+                                        {
+                                            "fieldName": "emb_rbq",
+                                            "dataType": "FloatVector",
+                                            "elementTypeParams": {"dim": "64"},
+                                        },
+                                        {
+                                            "fieldName": "emb_rbq_rf",
+                                            "dataType": "FloatVector",
+                                            "elementTypeParams": {"dim": "64"},
+                                        },
                                     ],
                                 },
                                 "indexParams": [
@@ -786,6 +797,20 @@ s3_allow_http = true
                                         "metricType": "COSINE",
                                         "indexType": "IVF_SQ8",
                                         "params": {"nlist": 16},
+                                    },
+                                    {
+                                        "fieldName": "emb_rbq",
+                                        "indexName": "idx_ivf_rbq",
+                                        "metricType": "L2",
+                                        "indexType": "IVF_RABITQ",
+                                        "params": {"nlist": 16, "refine": False},
+                                    },
+                                    {
+                                        "fieldName": "emb_rbq_rf",
+                                        "indexName": "idx_ivf_rbq_rf",
+                                        "metricType": "COSINE",
+                                        "indexType": "IVF_RABITQ",
+                                        "params": {"nlist": 16, "refine": True, "refine_type": "SQ8"},
                                     },
                                 ],
                             },
@@ -808,7 +833,15 @@ s3_allow_http = true
                                 for d in range(32)
                             ]
 
-                        ivf_total = 1200  # >= 1024 so Milvus builds real Faiss IVF_FLAT + IVF_SQ8 files
+                        def make_rbq_vec(row_id: int):
+                            c = row_id % 16
+                            sub = (row_id // 16) * 0.012
+                            return [
+                                round((10.0 if (d // 4) == c else 0.3) + sub + ((row_id * 7 + d * 13) % 31) * 0.002, 5)
+                                for d in range(64)
+                            ]
+
+                        ivf_total = 1200  # >= 1024 so Milvus builds real Faiss IVF_FLAT/SQ8/RABITQ files
                         for start in range(0, ivf_total, 400):
                             batch = [
                                 {
@@ -816,13 +849,15 @@ s3_allow_http = true
                                     "cluster_id": i % 16,
                                     "emb_flat": make_flat_vec(i),
                                     "emb_sq8": make_sq8_vec(i),
+                                    "emb_rbq": make_rbq_vec(i),
+                                    "emb_rbq_rf": make_rbq_vec(i),
                                 }
                                 for i in range(start, min(start + 400, ivf_total))
                             ]
                             rest_post(ep, "/v2/vectordb/entities/insert", {"collectionName": ivf_col, "data": batch}, tok)
 
                         rest_post(ep, "/v2/vectordb/collections/flush", {"collectionName": ivf_col}, tok)
-                        for idx_name in ("idx_ivf_flat", "idx_ivf_sq8"):
+                        for idx_name in ("idx_ivf_flat", "idx_ivf_sq8", "idx_ivf_rbq", "idx_ivf_rbq_rf"):
                             for attempt in range(60):
                                 desc = rest_post(
                                     ep,
@@ -844,6 +879,7 @@ s3_allow_http = true
 
                         q_flat_42 = "[" + ", ".join(str(x) for x in make_flat_vec(42)) + "]"
                         q_sq8_42 = "[" + ", ".join(str(x) for x in make_sq8_vec(42)) + "]"
+                        q_rbq_42 = "[" + ", ".join(str(x) for x in make_rbq_vec(42)) + "]"
 
                         cold_ivf_sql = f"""
                         ATTACH STORAGE '{root_uri}' AS ivf_lake (
@@ -864,17 +900,25 @@ s3_allow_http = true
                         FROM ivf_lake.{ivf_col}
                         ORDER BY sim DESC
                         LIMIT 5;
+                        SELECT id, cluster_id, vector_distance(emb_rbq, {q_rbq_42}) AS rbq_dist
+                        FROM ivf_lake.{ivf_col}
+                        ORDER BY rbq_dist ASC
+                        LIMIT 5;
+                        SELECT id, cluster_id, vector_distance(emb_rbq_rf, {q_rbq_42}) AS rbq_rf_sim
+                        FROM ivf_lake.{ivf_col}
+                        ORDER BY rbq_rf_sim DESC
+                        LIMIT 5;
                         SELECT milvus_index_stats() AS stats;
                         """
                         ivf_res = subprocess.run([milvus_sql_bin, "-c", cold_ivf_sql], capture_output=True, text=True)
                         if ivf_res.returncode != 0:
                             raise RuntimeError(
-                                f"milvus-sql 2-RTT Cold IVF E2E failed:\nSTDERR:\n{ivf_res.stderr}\nSTDOUT:\n{ivf_res.stdout}"
+                                f"milvus-sql 2-RTT/3-RTT Cold IVF E2E failed:\nSTDERR:\n{ivf_res.stderr}\nSTDOUT:\n{ivf_res.stdout}"
                             )
                         print(ivf_res.stdout)
                         assert f"| {ivf_total} " in ivf_res.stdout, ivf_res.stdout
                         assert "| 42 " in ivf_res.stdout, ivf_res.stdout
-                        # Extract JSON stats from output and verify 2-RTT Cold IVF executed & saved > 50% I/O!
+                        # Extract JSON stats from output and verify all 4 Cold IVF queries (FLAT/SQ8/RABITQ/RABITQ+Refine) ran & saved > 50% I/O!
                         stats_json = None
                         for line in ivf_res.stdout.splitlines():
                             if "cold_ivf_searches" in line:
@@ -884,15 +928,15 @@ s3_allow_http = true
                                     stats_json = json.loads(line[s_idx : e_idx + 1])
                                     break
                         assert stats_json is not None, ivf_res.stdout
-                        print("  LIVE 2-RTT Cold IVF Stats:", json.dumps(stats_json, indent=2))
-                        assert stats_json["cold_ivf_searches"] >= 2, stats_json
+                        print("  LIVE 2-RTT/3-RTT Cold IVF Stats:", json.dumps(stats_json, indent=2))
+                        assert stats_json["cold_ivf_searches"] >= 4, stats_json
                         assert stats_json["bruteforce_fallbacks"] == 0, stats_json
                         assert stats_json["cold_ivf_bytes_read"] > 0, stats_json
                         assert stats_json["cold_ivf_bytes_saved"] > stats_json["cold_ivf_bytes_read"], stats_json
                         total_ivf = stats_json["cold_ivf_bytes_read"] + stats_json["cold_ivf_bytes_saved"]
                         saved_pct = 100.0 * stats_json["cold_ivf_bytes_saved"] / total_ivf
                         print(
-                            f"[PASS] Live 2-RTT Cold IVF (IVF_FLAT + IVF_SQ8) verified! "
+                            f"[PASS] Live 2-RTT/3-RTT Cold IVF (IVF_FLAT + IVF_SQ8 + IVF_RABITQ + Refine) verified! "
                             f"bytes_read={stats_json['cold_ivf_bytes_read']} / {total_ivf} "
                             f"(saved {saved_pct:.1f}% I/O via Range GETs!)"
                         )

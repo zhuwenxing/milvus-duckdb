@@ -21,7 +21,7 @@ use milvus_knowhere::{
 
 use crate::cold_ivf::{
     ColdIvfIndex, clear_cold_ivf_cache, cold_ivf_stats, extract_nprobe_from_params,
-    is_cold_ivf_enabled, reset_cold_ivf_stats,
+    extract_refine_k_from_params, is_cold_ivf_enabled, reset_cold_ivf_stats,
 };
 use crate::error::{Error, Result};
 use crate::expr::FilterExpr;
@@ -123,7 +123,7 @@ fn is_cold_ivf_candidate(index_type: &str, dtype: KnowhereDType) -> bool {
     dtype == KnowhereDType::Fp32
         && matches!(
             index_type.to_ascii_uppercase().as_str(),
-            "IVF_FLAT" | "IVF_SQ8"
+            "IVF_FLAT" | "IVF_SQ8" | "IVF_RABITQ"
         )
 }
 
@@ -311,12 +311,15 @@ pub async fn search_segments_local_hits(
                 {
                     Ok(cold) => {
                         let nprobe = extract_nprobe_from_params(req.search_params_json.as_deref());
+                        let refine_k =
+                            extract_refine_k_from_params(req.search_params_json.as_deref());
                         match cold
                             .search(
                                 seg.client(),
                                 query_f32,
                                 req.top_k,
                                 nprobe,
+                                refine_k,
                                 logical_excluded.as_deref(),
                             )
                             .await

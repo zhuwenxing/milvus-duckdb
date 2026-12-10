@@ -1,20 +1,25 @@
-//! 2-RTT Object-Storage Cold Vector Search for Milvus 3.0 `IVF_FLAT` & `IVF_SQ8` indexes
-//! (Turbopuffer-style Range-Read lazy loading directly through `spiraldb/t4`).
+//! 2-RTT / 3-RTT Object-Storage Cold Vector Search for Milvus 3.0 `IVF_FLAT`, `IVF_SQ8`,
+//! and `IVF_RABITQ` (with optional `IndexRefine` `FLAT`/`SQ8`/`FP16`/`BF16`/`INT8`) indexes
+//! (Turbopuffer / Lakebase-style Range-Read lazy loading directly through `spiraldb/t4`).
 //!
 //! Instead of downloading and deserializing an entire multi-GB IVF index file on a cold query:
-//! 1. **RTT 1 (Header + Centroids + List Sizes, cached in L1 RAM LRU)**:
+//! 1. **RTT 1 (Header + Rotation Matrix + Centroids + List Sizes, cached in L1 RAM LRU)**:
 //!    - Unwraps Milvus `0x00fffabc` binlog header (~180 bytes) or `SLICE_META` slice map via small
 //!      `Range GET`s.
-//!    - Parses the Faiss `IwFl` (`IVF_FLAT`) or `IwSq` (`IVF_SQ8`) header, coarse quantizer
-//!      centroids (`nlist * dim * 4` bytes), optional `ScalarQuantizer` parameters, and
-//!      `ArrayInvertedLists` (`ilar`) list size table (`nlist * 8` bytes).
+//!    - Parses `IwFl` (`IVF_FLAT`), `IwSq` (`IVF_SQ8`), `IxPT(rrot) + IwrQ/Iwrq/Iwrr` (`IVF_RABITQ`),
+//!      and optional outer `IxRF` (`IndexRefine` header located at the tail of the base index).
 //!    - Typically reads **< 1%** of the index file!
 //! 2. **In-Memory Centroid Search (< 0.2 ms)**:
-//!    - Ranks all `nlist` centroids against the query vector and selects top `nprobe` clusters.
+//!    - Applies optional orthogonal rotation (`RandomRotationMatrix`) to the query, ranks all
+//!      `nlist` centroids, and selects top `nprobe` clusters.
 //! 3. **RTT 2 (Parallel `Range GET` of ONLY the `nprobe` clusters through `t4` NVMe/RAM cache)**:
-//!    - Concurrently fetches `[codes_i | ids_i]` for only the selected `nprobe` clusters.
+//!    - Concurrently fetches `[codes_i | ids_i | optional norms_i]` for only the selected `nprobe`
+//!      clusters (`IVF_RABITQ` 1-bit codes are ~29× smaller than `IVF_FLAT` at 1536-D!).
 //!    - Scores surviving (non-tombstoned, pre-filter-passing) candidates with exact L2/IP/COSINE
 //!      math and maps physical IDs back through Milvus's optional `NullableRowMap`.
+//! 4. **Optional RTT 3 (Coalesced `Range GET` Refine when `IxRF` is present)**:
+//!    - Fetches ONLY the top `top_k * refine_k` candidate vectors directly from the `refine_index`
+//!      byte range (`FLAT`/`SQ8`/`FP16`/`BF16`/`INT8`) and re-ranks against the un-rotated query.
 //!
 //! Subsequent warm queries hit `spiraldb/t4` local NVMe / RAM blocks with **0 S3 RTTs**.
 
@@ -129,6 +134,13 @@ fn env_cold_ivf_nprobe() -> Option<usize> {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&v| v > 0)
+}
+
+fn env_cold_ivf_refine_k() -> Option<f32> {
+    std::env::var("MILVUS_DUCKDB_COLD_IVF_REFINE_K")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|&k| k.is_finite() && k >= 1.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -317,8 +329,34 @@ fn parse_binlog_payload_bounds(
 }
 
 // ---------------------------------------------------------------------------
-// Parsed Faiss IVF_FLAT (`IwFl`) & IVF_SQ8 (`IwSq`) Header & Index
+// Parsed Faiss IVF_FLAT (`IwFl`), IVF_SQ8 (`IwSq`), IVF_RABITQ (`IxPT`/`IwrQ`/`Iwrr`),
+// and optional outer IndexRefine (`IxRF`) Header & Index
 // ---------------------------------------------------------------------------
+
+/// Row-major affine transform `y = A * x (+ b)` matching Faiss `LinearTransform` / `RandomRotationMatrix`.
+#[derive(Debug, Clone)]
+struct LinearTransform {
+    d_in: usize,
+    d_out: usize,
+    have_bias: bool,
+    a: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl LinearTransform {
+    fn apply(&self, x: &[f32]) -> Vec<f32> {
+        let mut y = vec![0.0f32; self.d_out];
+        for row in 0..self.d_out {
+            let mut acc = if self.have_bias { self.b[row] } else { 0.0 };
+            let a_row = &self.a[row * self.d_in..(row + 1) * self.d_in];
+            for (&aij, &xj) in a_row.iter().zip(x.iter()) {
+                acc += aij * xj;
+            }
+            y[row] = acc;
+        }
+        y
+    }
+}
 
 #[derive(Debug, Clone)]
 enum IvfEncoding {
@@ -333,6 +371,36 @@ enum IvfEncoding {
         /// If `true`, quantized value is residual `x - centroid`.
         by_residual: bool,
     },
+    /// Faiss / Knowhere RaBitQ (`IwrQ` 1-bit legacy, `Iwrq` 1-bit baseline, `Iwrr` multi-bit 2..=9).
+    RaBitQ {
+        nb_bits: u8,
+        by_residual: bool,
+    },
+}
+
+/// Optional contiguous row-addressable `IndexRefine` storage (`IxRF`) appended after `base_index`.
+#[derive(Debug, Clone)]
+enum RefineEncoding {
+    FlatFp32,
+    Sq8 {
+        vmin: Vec<f32>,
+        vdiff: Vec<f32>,
+    },
+    Fp16,
+    Bf16,
+    Int8Signed,
+}
+
+#[derive(Debug, Clone)]
+struct RefineIndexSpan {
+    /// Logical stream byte offset where contiguous row-major refine codes begin.
+    data_offset: u64,
+    /// Byte length per vector (`dim * 4`, `dim * 2`, or `dim`).
+    row_stride: usize,
+    ntotal: usize,
+    encoding: RefineEncoding,
+    /// Default `k_factor` stored at the tail of `IxRF`.
+    default_k_factor: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -342,9 +410,9 @@ struct IvfListSpan {
     total_bytes: u64,
 }
 
-/// Cached lightweight header for a Milvus 3.0 `IVF_FLAT` or `IVF_SQ8` segment index.
-/// Holds ONLY centroids + byte offset table (~0.3% of full index size) in RAM; inverted
-/// lists remain on S3 / NVMe `t4` and are range-read on demand.
+/// Cached lightweight header for a Milvus 3.0 `IVF_FLAT`, `IVF_SQ8`, or `IVF_RABITQ` segment index.
+/// Holds ONLY pre-transforms + centroids + byte offset tables in RAM; inverted lists and
+/// optional refine vectors remain on S3 / NVMe `t4` and are range-read on demand.
 #[derive(Debug)]
 pub struct ColdIvfIndex {
     stream: LogicalIndexStream,
@@ -358,6 +426,8 @@ pub struct ColdIvfIndex {
     nlist: usize,
     default_nprobe: usize,
     code_size: usize,
+    /// Optional pre-transform chain (e.g., `RandomRotationMatrix` for `IVF_RABITQ`).
+    pre_transforms: Vec<LinearTransform>,
     /// Contiguous `[nlist * dim]` FP32 coarse centroids.
     centroids: Vec<f32>,
     encoding: IvfEncoding,
@@ -366,6 +436,8 @@ pub struct ColdIvfIndex {
     /// True for Knowhere `IndexIVFFlatCosine`, which stores un-normalized FP32 vectors in `codes`
     /// and appends `n` L2 norms (`f32`) right after `ids` in every `ilar` inverted list.
     with_norm: bool,
+    /// Optional 3rd-RTT contiguous row-addressable refine storage (`IxRF`).
+    refine: Option<RefineIndexSpan>,
     nullable_map: Option<NullableRowMap>,
 }
 
@@ -383,6 +455,11 @@ impl ColdIvfIndex {
     }
 
     pub fn estimated_header_ram_bytes(&self) -> u64 {
+        let transform_bytes: u64 = self
+            .pre_transforms
+            .iter()
+            .map(|t| ((t.a.len() + t.b.len()) * 4) as u64)
+            .sum();
         let centroid_bytes = (self.centroids.len() * 4) as u64;
         let list_meta = (self.lists.len() * std::mem::size_of::<IvfListSpan>()) as u64;
         let null_bytes = self
@@ -390,10 +467,10 @@ impl ColdIvfIndex {
             .as_ref()
             .map(|m| (m.phys_to_logical.len() * std::mem::size_of::<usize>()) as u64)
             .unwrap_or(0);
-        centroid_bytes + list_meta + null_bytes + 4096
+        transform_bytes + centroid_bytes + list_meta + null_bytes + 4096
     }
 
-    /// Open (or retrieve from L1 RAM cache) a 2-RTT Cold IVF index for `idx_info`.
+    /// Open (or retrieve from L1 RAM cache) a 2-RTT / 3-RTT Cold IVF index for `idx_info`.
     pub async fn open_cached(
         client: &StorageClient,
         segment_base: &str,
@@ -450,31 +527,39 @@ impl ColdIvfIndex {
         // 2. Build LogicalIndexStream across either SLICE_META slices or the single IVF file
         let stream = build_ivf_logical_stream(client, &by_name, &idx_info.index_type).await?;
 
-        // 3. RTT 1: Read header + centroids + inverted-list size table via Range GET (NOT full file!)
+        // 3. RTT 1: Read header + optional rotation matrix + centroids + inverted-list size table
+        // via bounded incremental Range GETs (NEVER downloads inverted lists or refine payloads!).
         let first_len = stream.total_len.min(INITIAL_HEADER_PROBE_BYTES);
         let mut prefix = stream.read_range(client, 0, first_len).await?;
-        let parsed = match parse_faiss_ivf_header(&prefix, stream.total_len)? {
-            HeaderParseOutcome::Ready(hdr) => hdr,
-            HeaderParseOutcome::NeedBytes(needed) => {
-                if needed > stream.total_len {
-                    return Err(Error::Integrity(format!(
-                        "IVF header requires {needed} bytes > stream len {}",
-                        stream.total_len
-                    )));
-                }
-                let more = stream
-                    .read_range(client, prefix.len() as u64, needed)
-                    .await?;
-                prefix.extend_from_slice(&more);
+        let parsed = {
+            let mut rounds = 0usize;
+            loop {
                 match parse_faiss_ivf_header(&prefix, stream.total_len)? {
-                    HeaderParseOutcome::Ready(hdr) => hdr,
-                    HeaderParseOutcome::NeedBytes(n2) => {
-                        return Err(Error::Integrity(format!(
-                            "IVF header incomplete even after reading {needed} bytes (wants {n2})"
-                        )));
+                    HeaderParseOutcome::Ready(hdr) => break hdr,
+                    HeaderParseOutcome::NeedBytes(needed) => {
+                        rounds += 1;
+                        if rounds > 6 || needed > stream.total_len || needed <= prefix.len() as u64 {
+                            return Err(Error::Integrity(format!(
+                                "IVF header requires {needed} bytes (have {}, stream len {}, round {rounds})",
+                                prefix.len(),
+                                stream.total_len
+                            )));
+                        }
+                        let more = stream
+                            .read_range(client, prefix.len() as u64, needed)
+                            .await?;
+                        prefix.extend_from_slice(&more);
                     }
                 }
             }
+        };
+
+        // 4. If wrapped in `IxRF` (IndexRefine), probe ONLY the refine index header at `base_end`
+        // + trailing 4-byte `k_factor` without reading either the inverted lists or refine vectors!
+        let refine = if parsed.has_outer_refine {
+            Some(parse_refine_index_span(client, &stream, parsed.base_end, parsed.dim).await?)
+        } else {
+            None
         };
 
         let metric_label = idx_info
@@ -490,6 +575,7 @@ impl ColdIvfIndex {
         let index_type_label = match parsed.encoding {
             IvfEncoding::FlatFp32 => "IVF_FLAT".into(),
             IvfEncoding::Sq8 { .. } => "IVF_SQ8".into(),
+            IvfEncoding::RaBitQ { .. } => "IVF_RABITQ".into(),
         };
 
         Ok(Self {
@@ -502,22 +588,25 @@ impl ColdIvfIndex {
             nlist: parsed.nlist,
             default_nprobe: parsed.default_nprobe.max(1),
             code_size: parsed.code_size,
+            pre_transforms: parsed.pre_transforms,
             centroids: parsed.centroids,
             encoding: parsed.encoding,
             lists: parsed.lists,
             with_norm: parsed.with_norm,
+            refine,
             nullable_map,
         })
     }
 
-    /// Execute a 2-RTT Range-Read IVF search against `client` (backed by `spiraldb/t4`),
-    /// returning `(logical_row, distance)` hits ranked in metric order.
+    /// Execute a 2-RTT (or 3-RTT when `IxRF` refine is present) Range-Read IVF search against
+    /// `client` (backed by `spiraldb/t4`), returning `(logical_row, distance)` hits in metric order.
     pub async fn search(
         &self,
         client: &StorageClient,
         query: &[f32],
         top_k: usize,
         nprobe_override: Option<usize>,
+        refine_k_override: Option<f32>,
         logical_excluded_bitset: Option<&[u8]>,
     ) -> Result<Vec<(u64, f32)>> {
         if query.len() != self.dim {
@@ -548,6 +637,19 @@ impl ColdIvfIndex {
             query
         };
 
+        // Apply optional pre-transform chain (e.g. RandomRotationMatrix for IVF_RABITQ)
+        let transformed_owned: Vec<f32>;
+        let q_search: &[f32] = if self.pre_transforms.is_empty() {
+            q
+        } else {
+            let mut cur = q.to_vec();
+            for t in &self.pre_transforms {
+                cur = t.apply(&cur);
+            }
+            transformed_owned = cur;
+            &transformed_owned
+        };
+
         // 1. In-memory coarse centroid ranking (< 0.2 ms)
         // Adaptive default nprobe = ceil(sqrt(nlist)) capped at 32 (classic IVF heuristic:
         // probes 4/16 = 25% on small indexes and 32/1024 = 3.1% on production indexes),
@@ -567,9 +669,9 @@ impl ColdIvfIndex {
             }
             let c = &self.centroids[cid * self.dim..(cid + 1) * self.dim];
             let score = if is_ip {
-                dot_f32(q, c)
+                dot_f32(q_search, c)
             } else {
-                l2_sq_f32(q, c)
+                l2_sq_f32(q_search, c)
             };
             centroid_scores.push((cid, score));
         }
@@ -598,11 +700,7 @@ impl ColdIvfIndex {
         });
         let fetched_lists = try_join_all(futs).await?;
 
-        let bytes_read: u64 = fetched_lists.iter().map(|(_, b)| b.len() as u64).sum();
-        COLD_IVF_SEARCHES.fetch_add(1, Ordering::Relaxed);
-        COLD_IVF_LISTS_PROBED.fetch_add(fetched_lists.len() as u64, Ordering::Relaxed);
-        COLD_IVF_BYTES_READ.fetch_add(bytes_read, Ordering::Relaxed);
-        COLD_IVF_TOTAL_INDEX_BYTES.fetch_add(self.stream.total_len, Ordering::Relaxed);
+        let mut total_bytes_read: u64 = fetched_lists.iter().map(|(_, b)| b.len() as u64).sum();
 
         // Project logical exclusion bitset into physical domain if nullable
         let phys_excluded_owned = match (logical_excluded_bitset, &self.nullable_map) {
@@ -614,8 +712,24 @@ impl ColdIvfIndex {
             (None, log_bits) => log_bits,
         };
 
-        // 3. Score candidates & maintain Top-K heap
-        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(top_k + 1);
+        // Determine candidate count for RTT 2: if 3rd-RTT refine is active, collect `top_k * refine_k`.
+        let cand_k = if let Some(ref rf) = self.refine {
+            let k_fac = refine_k_override
+                .or_else(env_cold_ivf_refine_k)
+                .unwrap_or_else(|| rf.default_k_factor.max(4.0))
+                .max(1.0);
+            ((top_k as f32 * k_fac).ceil() as usize).max(top_k)
+        } else {
+            top_k
+        };
+
+        // 3. Score candidates & maintain Top-`cand_k` heap
+        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(cand_k + 1);
+        let q_search_norm_l2sqr = if is_ip {
+            dot_f32(q_search, q_search)
+        } else {
+            0.0
+        };
         for (cid, raw) in fetched_lists {
             let span = self.lists[cid];
             let count = span.count;
@@ -637,6 +751,17 @@ impl ColdIvfIndex {
                 None
             };
             let centroid = &self.centroids[cid * self.dim..(cid + 1) * self.dim];
+
+            // Precompute per-cluster RaBitQ query factors once per probed list
+            let rbq_qfac = match &self.encoding {
+                IvfEncoding::RaBitQ { by_residual, .. } => Some(RaBitQClusterQuery::new(
+                    q_search,
+                    if *by_residual { Some(centroid) } else { None },
+                    q_search_norm_l2sqr,
+                    is_ip,
+                )),
+                _ => None,
+            };
 
             for i in 0..count {
                 let phys_id = i64::from_le_bytes(ids_buf[i * 8..(i + 1) * 8].try_into().unwrap());
@@ -662,9 +787,9 @@ impl ColdIvfIndex {
                 let raw_score = match &self.encoding {
                     IvfEncoding::FlatFp32 => {
                         if is_ip {
-                            dot_f32_le_bytes(q, code)
+                            dot_f32_le_bytes(q_search, code)
                         } else {
-                            l2_sq_f32_le_bytes(q, code)
+                            l2_sq_f32_le_bytes(q_search, code)
                         }
                     }
                     IvfEncoding::Sq8 {
@@ -673,9 +798,29 @@ impl ColdIvfIndex {
                         by_residual,
                     } => {
                         if is_ip {
-                            dot_sq8(q, code, vmin, vdiff, if *by_residual { Some(centroid) } else { None })
+                            dot_sq8(
+                                q_search,
+                                code,
+                                vmin,
+                                vdiff,
+                                if *by_residual { Some(centroid) } else { None },
+                            )
                         } else {
-                            l2_sq_sq8(q, code, vmin, vdiff, if *by_residual { Some(centroid) } else { None })
+                            l2_sq_sq8(
+                                q_search,
+                                code,
+                                vmin,
+                                vdiff,
+                                if *by_residual { Some(centroid) } else { None },
+                            )
+                        }
+                    }
+                    IvfEncoding::RaBitQ { nb_bits, .. } => {
+                        let qfac = rbq_qfac.as_ref().unwrap();
+                        if *nb_bits <= 1 {
+                            score_rabitq_1bit(qfac, code, self.dim, is_ip)
+                        } else {
+                            score_rabitq_multibit(qfac, code, self.dim, *nb_bits as usize, is_ip)
                         }
                     }
                 };
@@ -691,9 +836,10 @@ impl ColdIvfIndex {
                 // For L2 (smaller is better): max-heap on `score` (largest score at root).
                 // For IP/COSINE (larger is better): min-heap on `score` (smallest score at root).
                 let heap_key = if is_ip { -score } else { score };
-                if heap.len() < top_k {
+                if heap.len() < cand_k {
                     heap.push(HeapEntry {
                         sort_key: heap_key,
+                        phys_id: pid,
                         row: logical_row,
                         score,
                     });
@@ -703,6 +849,7 @@ impl ColdIvfIndex {
                     heap.pop();
                     heap.push(HeapEntry {
                         sort_key: heap_key,
+                        phys_id: pid,
                         row: logical_row,
                         score,
                     });
@@ -710,12 +857,85 @@ impl ColdIvfIndex {
             }
         }
 
-        let mut results: Vec<(u64, f32)> = heap.into_iter().map(|e| (e.row, e.score)).collect();
+        // 4. Optional RTT 3: Coalesced parallel Range-GET of ONLY the `cand_k` winning vectors
+        // from `refine_index` (`FLAT` / `SQ8` / `FP16` / `BF16` / `INT8`)!
+        let mut results: Vec<(u64, f32)> = if let Some(ref rf) = self.refine {
+            let mut cands: Vec<HeapEntry> = heap.into_iter().collect();
+            if cands.is_empty() {
+                Vec::new()
+            } else {
+                // Sort by physical ID so nearby rows coalesce into single Range GETs (<= 4 KiB gap)
+                cands.sort_unstable_by_key(|c| c.phys_id);
+                let stride = rf.row_stride as u64;
+                const COALESCE_GAP_BYTES: u64 = 4096;
+
+                struct CoalescedGroup {
+                    start_offset: u64,
+                    end_offset: u64,
+                    items: Vec<(usize, u64, u64)>, // (phys_id, logical_row, offset_in_group)
+                }
+                let mut groups: Vec<CoalescedGroup> = Vec::new();
+                for c in &cands {
+                    if c.phys_id >= rf.ntotal {
+                        continue;
+                    }
+                    let row_start = rf.data_offset + (c.phys_id as u64) * stride;
+                    let row_end = row_start + stride;
+                    if let Some(last) = groups.last_mut()
+                        && row_start <= last.end_offset + COALESCE_GAP_BYTES
+                    {
+                        let rel = row_start - last.start_offset;
+                        last.end_offset = last.end_offset.max(row_end);
+                        last.items.push((c.phys_id, c.row, rel));
+                    } else {
+                        groups.push(CoalescedGroup {
+                            start_offset: row_start,
+                            end_offset: row_end,
+                            items: vec![(c.phys_id, c.row, 0)],
+                        });
+                    }
+                }
+
+                let rf_futs = groups.iter().map(|g| async move {
+                    let bytes = self
+                        .stream
+                        .read_range(client, g.start_offset, g.end_offset)
+                        .await?;
+                    Ok::<Vec<u8>, Error>(bytes)
+                });
+                let rf_bufs = try_join_all(rf_futs).await?;
+                total_bytes_read += rf_bufs.iter().map(|b| b.len() as u64).sum::<u64>();
+
+                let mut refined = Vec::with_capacity(cands.len());
+                for (g, buf) in groups.iter().zip(rf_bufs.iter()) {
+                    for &(_pid, logical_row, rel) in &g.items {
+                        let start = rel as usize;
+                        let end = start + rf.row_stride;
+                        if end > buf.len() {
+                            continue;
+                        }
+                        let row_bytes = &buf[start..end];
+                        let score = score_refine_vector(q, row_bytes, &rf.encoding, is_ip);
+                        refined.push((logical_row, score));
+                    }
+                }
+                refined
+            }
+        } else {
+            heap.into_iter().map(|e| (e.row, e.score)).collect()
+        };
+
+        COLD_IVF_SEARCHES.fetch_add(1, Ordering::Relaxed);
+        COLD_IVF_LISTS_PROBED.fetch_add(centroid_scores.len() as u64, Ordering::Relaxed);
+        COLD_IVF_BYTES_READ.fetch_add(total_bytes_read, Ordering::Relaxed);
+        COLD_IVF_TOTAL_INDEX_BYTES.fetch_add(self.stream.total_len, Ordering::Relaxed);
+
         if is_ip {
             results.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         } else {
             results.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         }
+        results.truncate(top_k);
         Ok(results)
     }
 }
@@ -723,6 +943,7 @@ impl ColdIvfIndex {
 #[derive(Debug, Clone, Copy)]
 struct HeapEntry {
     sort_key: f32,
+    phys_id: usize,
     row: u64,
     score: f32,
 }
@@ -840,7 +1061,8 @@ async fn build_ivf_logical_stream(
 }
 
 // ---------------------------------------------------------------------------
-// Faiss `IwFl` (`IVF_FLAT`) & `IwSq` (`IVF_SQ8`) Binary Header Parser
+// Faiss `IwFl` (`IVF_FLAT`), `IwSq` (`IVF_SQ8`), `IxPT`+`IwrQ`/`Iwrq`/`Iwrr`
+// (`IVF_RABITQ`), and outer `IxRF` (`IndexRefine`) Binary Header Parser
 // ---------------------------------------------------------------------------
 
 struct ParsedIvfHeader {
@@ -850,10 +1072,14 @@ struct ParsedIvfHeader {
     nlist: usize,
     default_nprobe: usize,
     code_size: usize,
+    pre_transforms: Vec<LinearTransform>,
     centroids: Vec<f32>,
     encoding: IvfEncoding,
     lists: Vec<IvfListSpan>,
     with_norm: bool,
+    has_outer_refine: bool,
+    /// Exact byte offset in `stream` where the base IVF index ends (and `refine_index` begins if `has_outer_refine`).
+    base_end: u64,
 }
 
 enum HeaderParseOutcome {
@@ -927,22 +1153,7 @@ impl From<u64> for ParseErr {
     }
 }
 
-fn parse_faiss_ivf_header_inner(
-    buf: &[u8],
-    total_stream_len: u64,
-) -> std::result::Result<ParsedIvfHeader, ParseErr> {
-    let mut r = CursorReader::new(buf);
-    let fourcc = r.read_bytes(4)?;
-    let is_flat = fourcc == b"IwFl";
-    let is_sq = fourcc == b"IwSq";
-    if !is_flat && !is_sq {
-        return Err(ParseErr::Fatal(Error::UnsupportedLegacy(format!(
-            "unsupported Faiss IVF fourcc {:?} for cold range-read",
-            String::from_utf8_lossy(fourcc)
-        ))));
-    }
-
-    // IndexHeader: d(i32), ntotal(i64), dummy1(i64), dummy2(i64), is_trained(u8), metric_type(i32)
+fn read_index_header(r: &mut CursorReader<'_>) -> std::result::Result<(usize, usize, i32), ParseErr> {
     let dim = r.read_i32()?;
     let ntotal = r.read_i64()?;
     let _dummy1 = r.read_i64()?;
@@ -954,11 +1165,108 @@ fn parse_faiss_ivf_header_inner(
     }
     if dim <= 0 || ntotal < 0 {
         return Err(ParseErr::Fatal(Error::Integrity(format!(
-            "invalid Faiss IVF header dim={dim} ntotal={ntotal}"
+            "invalid Faiss IndexHeader dim={dim} ntotal={ntotal}"
         ))));
     }
-    let dim = dim as usize;
-    let ntotal = ntotal as usize;
+    Ok((dim as usize, ntotal as usize, faiss_metric))
+}
+
+fn read_linear_transform(
+    r: &mut CursorReader<'_>,
+    buf_len: usize,
+    total_stream_len: u64,
+) -> std::result::Result<LinearTransform, ParseErr> {
+    let vt_fourcc = r.read_bytes(4)?;
+    if vt_fourcc != b"rrot" && vt_fourcc != b"LTra" {
+        return Err(ParseErr::Fatal(Error::UnsupportedLegacy(format!(
+            "unsupported VectorTransform fourcc {:?} for cold range-read",
+            String::from_utf8_lossy(vt_fourcc)
+        ))));
+    }
+    let have_bias = r.read_u8()? != 0;
+    let a_len = r.read_u64()? as usize;
+    let a_bytes = a_len.saturating_mul(4);
+    if r.pos + a_bytes > buf_len {
+        return Err(ParseErr::NeedMore(
+            (r.pos as u64 + a_bytes as u64 + 65536).min(total_stream_len),
+        ));
+    }
+    let a_raw = r.read_bytes(a_bytes)?;
+    let mut a = Vec::with_capacity(a_len);
+    for chunk in a_raw.chunks_exact(4) {
+        a.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    let b_len = r.read_u64()? as usize;
+    let b_bytes = b_len.saturating_mul(4);
+    let b_raw = r.read_bytes(b_bytes)?;
+    let mut b = Vec::with_capacity(b_len);
+    for chunk in b_raw.chunks_exact(4) {
+        b.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    let d_in = r.read_i32()? as usize;
+    let d_out = r.read_i32()? as usize;
+    let _is_trained = r.read_u8()?;
+    if a.len() != d_out.saturating_mul(d_in) || (have_bias && b.len() != d_out) {
+        return Err(ParseErr::Fatal(Error::Integrity(format!(
+            "LinearTransform shape mismatch: d_in={d_in} d_out={d_out} a={} b={}",
+            a.len(),
+            b.len()
+        ))));
+    }
+    Ok(LinearTransform {
+        d_in,
+        d_out,
+        have_bias,
+        a,
+        b,
+    })
+}
+
+fn parse_faiss_ivf_header_inner(
+    buf: &[u8],
+    total_stream_len: u64,
+) -> std::result::Result<ParsedIvfHeader, ParseErr> {
+    let mut r = CursorReader::new(buf);
+    let mut fourcc = r.read_bytes(4)?;
+
+    // Optional outer `IxRF` (IndexRefine wrapping base_index + refine_index)
+    let mut has_outer_refine = false;
+    if fourcc == b"IxRF" {
+        has_outer_refine = true;
+        let _ = read_index_header(&mut r)?;
+        fourcc = r.read_bytes(4)?;
+    }
+
+    // Optional `IxPT` (IndexPreTransform wrapping RandomRotationMatrix + inner IVF)
+    let mut pre_transforms = Vec::new();
+    if fourcc == b"IxPT" {
+        let _ = read_index_header(&mut r)?;
+        let nt = r.read_i32()?;
+        if !(0..=8).contains(&nt) {
+            return Err(ParseErr::Fatal(Error::Integrity(format!(
+                "unexpected IndexPreTransform chain length {nt}"
+            ))));
+        }
+        for _ in 0..nt {
+            pre_transforms.push(read_linear_transform(&mut r, buf.len(), total_stream_len)?);
+        }
+        fourcc = r.read_bytes(4)?;
+    }
+
+    let is_flat = fourcc == b"IwFl";
+    let is_sq = fourcc == b"IwSq";
+    let is_rbq_legacy = fourcc == b"IwrQ";
+    let is_rbq_1bit = fourcc == b"Iwrq";
+    let is_rbq_multi = fourcc == b"Iwrr";
+    let is_rbq = is_rbq_legacy || is_rbq_1bit || is_rbq_multi;
+    if !is_flat && !is_sq && !is_rbq {
+        return Err(ParseErr::Fatal(Error::UnsupportedLegacy(format!(
+            "unsupported Faiss IVF fourcc {:?} for cold range-read",
+            String::from_utf8_lossy(fourcc)
+        ))));
+    }
+
+    let (dim, ntotal, faiss_metric) = read_index_header(&mut r)?;
 
     let nlist = r.read_u64()? as usize;
     let default_nprobe = r.read_u64()? as usize;
@@ -971,15 +1279,7 @@ fn parse_faiss_ivf_header_inner(
             String::from_utf8_lossy(q_fourcc)
         ))));
     }
-    let q_dim = r.read_i32()? as usize;
-    let q_ntotal = r.read_i64()? as usize;
-    let _qd1 = r.read_i64()?;
-    let _qd2 = r.read_i64()?;
-    let _qtr = r.read_u8()?;
-    let q_metric = r.read_i32()?;
-    if q_metric > 1 {
-        let _q_marg = r.read_f32()?;
-    }
+    let (q_dim, q_ntotal, _q_metric) = read_index_header(&mut r)?;
     if q_dim != dim || q_ntotal != nlist {
         return Err(ParseErr::Fatal(Error::Integrity(format!(
             "quantizer mismatch: q_dim={q_dim} vs dim={dim}, q_ntotal={q_ntotal} vs nlist={nlist}"
@@ -1025,7 +1325,7 @@ fn parse_faiss_ivf_header_inner(
         let _ = r.read_bytes(ht_len.saturating_mul(16))?;
     }
 
-    // ScalarQuantizer header for IwSq (IVF_SQ8)
+    // Encoding-specific header: ScalarQuantizer (IwSq) or RaBitQuantizer (IwrQ/Iwrq/Iwrr)
     let encoding = if is_sq {
         let qtype = r.read_i32()?;
         let _rangestat = r.read_i32()?;
@@ -1066,6 +1366,33 @@ fn parse_faiss_ivf_header_inner(
             vdiff,
             by_residual,
         }
+    } else if is_rbq {
+        let rbq_d = r.read_u64()? as usize;
+        let _rbq_code_size = r.read_u64()? as usize;
+        let _rbq_metric = r.read_i32()?;
+        let nb_bits = if is_rbq_multi {
+            let v = r.read_u64()?;
+            if !(1..=9).contains(&v) {
+                return Err(ParseErr::Fatal(Error::Integrity(format!(
+                    "invalid RaBitQuantizer nb_bits={v}"
+                ))));
+            }
+            v as u8
+        } else {
+            1u8
+        };
+        if rbq_d != dim || !(1..=9).contains(&nb_bits) {
+            return Err(ParseErr::Fatal(Error::Integrity(format!(
+                "invalid RaBitQuantizer header: d={rbq_d} (expected {dim}), nb_bits={nb_bits}"
+            ))));
+        }
+        let _ivf_rbq_code_size = r.read_u64()?;
+        let by_residual = r.read_u8()? != 0;
+        let _qb = r.read_u8()?;
+        IvfEncoding::RaBitQ {
+            nb_bits,
+            by_residual,
+        }
     } else {
         IvfEncoding::FlatFp32
     };
@@ -1085,6 +1412,22 @@ fn parse_faiss_ivf_header_inner(
             "InvertedLists nlist {il_nlist} != header nlist {nlist}"
         ))));
     }
+    // Validate minimum code_size for RaBitQ so scoring kernels never index out of bounds
+    if let IvfEncoding::RaBitQ { nb_bits, .. } = &encoding {
+        let sign_bytes = dim.div_ceil(8);
+        let min_cs = if *nb_bits <= 1 {
+            sign_bytes + 8
+        } else {
+            let ex_bits = (*nb_bits as usize) - 1;
+            sign_bytes + 12 + (dim * ex_bits).div_ceil(8) + 8
+        };
+        if code_size < min_cs {
+            return Err(ParseErr::Fatal(Error::Integrity(format!(
+                "RaBitQ code_size {code_size} < minimum {min_cs} for dim={dim} nb_bits={nb_bits}"
+            ))));
+        }
+    }
+
     let list_type = r.read_bytes(4)?;
     let mut list_counts = vec![0usize; nlist];
     if list_type == b"full" {
@@ -1124,7 +1467,14 @@ fn parse_faiss_ivf_header_inner(
     let remaining = total_stream_len.saturating_sub(header_end);
     let plain_bytes = total_items.saturating_mul((code_size as u64) + 8);
     let norm_bytes = total_items.saturating_mul((code_size as u64) + 12);
-    let with_norm = if total_items > 0 && remaining == norm_bytes {
+    let with_norm = if has_outer_refine {
+        if plain_bytes > remaining {
+            return Err(ParseErr::Fatal(Error::Integrity(format!(
+                "IVF base_index payload {plain_bytes} exceeds remaining {remaining} bytes before refine_index"
+            ))));
+        }
+        false
+    } else if is_flat && total_items > 0 && remaining == norm_bytes {
         true
     } else if remaining == plain_bytes {
         false
@@ -1159,10 +1509,191 @@ fn parse_faiss_ivf_header_inner(
         nlist,
         default_nprobe,
         code_size,
+        pre_transforms,
         centroids,
         encoding,
         lists,
         with_norm,
+        has_outer_refine,
+        base_end: cursor,
+    })
+}
+
+/// Probe ONLY the header of `IndexRefine::refine_index` (`IxF2`/`IxFI`/`IxSQ`) at `refine_start`
+/// plus the trailing 4-byte `k_factor` without reading any refine vector payloads!
+async fn parse_refine_index_span(
+    client: &StorageClient,
+    stream: &LogicalIndexStream,
+    refine_start: u64,
+    expected_dim: usize,
+) -> Result<RefineIndexSpan> {
+    if refine_start + 4 > stream.total_len {
+        return Err(Error::Integrity("truncated IxRF refine_index".into()));
+    }
+    let probe_end = (refine_start + INITIAL_HEADER_PROBE_BYTES).min(stream.total_len);
+    let buf = stream.read_range(client, refine_start, probe_end).await?;
+    let mut r = CursorReader::new(&buf);
+    let fourcc = r
+        .read_bytes(4)
+        .map_err(|_| Error::Integrity("truncated refine_index fourcc".into()))?;
+    let (rf_dim, rf_ntotal, _rf_metric) = read_index_header(&mut r).map_err(|e| match e {
+        ParseErr::Fatal(err) => err,
+        ParseErr::NeedMore(_) => Error::Integrity("truncated refine_index header".into()),
+    })?;
+    if rf_dim != expected_dim {
+        return Err(Error::Integrity(format!(
+            "refine_index dim {rf_dim} != base dim {expected_dim}"
+        )));
+    }
+
+    let (encoding, row_stride, codes_bytes_len) = if fourcc == b"IxF2" || fourcc == b"IxFI" {
+        let vec_len = r
+            .read_u64()
+            .map_err(|_| Error::Integrity("truncated IxF2/IxFI codes len".into()))?
+            as usize;
+        let expected_f32 = rf_ntotal.saturating_mul(rf_dim);
+        let bytes_len = if vec_len == expected_f32 {
+            (expected_f32 as u64) * 4
+        } else if vec_len == expected_f32 * 4 {
+            vec_len as u64
+        } else {
+            return Err(Error::Integrity(format!(
+                "unexpected FLAT refine_index vec_len={vec_len} for ntotal={rf_ntotal} dim={rf_dim}"
+            )));
+        };
+        (RefineEncoding::FlatFp32, rf_dim * 4, bytes_len)
+    } else if fourcc == b"IxSQ" {
+        let qtype = r
+            .read_i32()
+            .map_err(|_| Error::Integrity("truncated IxSQ qtype".into()))?;
+        let _rangestat = r
+            .read_i32()
+            .map_err(|_| Error::Integrity("truncated IxSQ rangestat".into()))?;
+        let _rangestat_arg = r
+            .read_f32()
+            .map_err(|_| Error::Integrity("truncated IxSQ rangestat_arg".into()))?;
+        let sq_d = r
+            .read_u64()
+            .map_err(|_| Error::Integrity("truncated IxSQ d".into()))? as usize;
+        let sq_code_size = r
+            .read_u64()
+            .map_err(|_| Error::Integrity("truncated IxSQ code_size".into()))? as usize;
+        let trained_len = r
+            .read_u64()
+            .map_err(|_| Error::Integrity("truncated IxSQ trained_len".into()))? as usize;
+        if sq_d != rf_dim {
+            return Err(Error::Integrity(format!(
+                "IxSQ refine dim mismatch: {sq_d} != {rf_dim}"
+            )));
+        }
+        let trained_raw = r
+            .read_bytes(trained_len.saturating_mul(4))
+            .map_err(|_| Error::Integrity("truncated IxSQ trained table".into()))?;
+        let mut trained = Vec::with_capacity(trained_len);
+        for chunk in trained_raw.chunks_exact(4) {
+            trained.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let enc = match qtype {
+            // QT_8bit = 0, QT_8bit_uniform = 2
+            0 | 2 => {
+                if sq_code_size != rf_dim {
+                    return Err(Error::Integrity(format!(
+                        "IxSQ SQ8 code_size {sq_code_size} != dim {rf_dim}"
+                    )));
+                }
+                let (vmin, vdiff) = if trained.len() == 2 * rf_dim {
+                    (trained[..rf_dim].to_vec(), trained[rf_dim..].to_vec())
+                } else if trained.len() == 2 {
+                    (vec![trained[0]], vec![trained[1]])
+                } else {
+                    return Err(Error::Integrity(format!(
+                        "unexpected IxSQ SQ8 trained len {} for dim={rf_dim}",
+                        trained.len()
+                    )));
+                };
+                RefineEncoding::Sq8 { vmin, vdiff }
+            }
+            // QT_fp16 = 4
+            4 => {
+                if sq_code_size != rf_dim * 2 {
+                    return Err(Error::Integrity(format!(
+                        "IxSQ FP16 code_size {sq_code_size} != 2*dim"
+                    )));
+                }
+                RefineEncoding::Fp16
+            }
+            // QT_bf16 = 7
+            7 => {
+                if sq_code_size != rf_dim * 2 {
+                    return Err(Error::Integrity(format!(
+                        "IxSQ BF16 code_size {sq_code_size} != 2*dim"
+                    )));
+                }
+                RefineEncoding::Bf16
+            }
+            // QT_8bit_direct_signed = 8
+            8 => {
+                if sq_code_size != rf_dim {
+                    return Err(Error::Integrity(format!(
+                        "IxSQ INT8 code_size {sq_code_size} != dim"
+                    )));
+                }
+                RefineEncoding::Int8Signed
+            }
+            other => {
+                return Err(Error::UnsupportedLegacy(format!(
+                    "unsupported IxSQ refine qtype={other} (cold refine supports FLAT/SQ8/SQ8U/FP16/BF16/INT8)"
+                )));
+            }
+        };
+        let codes_len = r
+            .read_u64()
+            .map_err(|_| Error::Integrity("truncated IxSQ codes len".into()))?;
+        let expected_bytes = (rf_ntotal as u64).saturating_mul(sq_code_size as u64);
+        if codes_len != expected_bytes {
+            return Err(Error::Integrity(format!(
+                "IxSQ refine codes_len {codes_len} != expected {expected_bytes}"
+            )));
+        }
+        (enc, sq_code_size, codes_len)
+    } else {
+        return Err(Error::UnsupportedLegacy(format!(
+            "unsupported IxRF refine_index fourcc {:?}",
+            String::from_utf8_lossy(fourcc)
+        )));
+    };
+
+    let data_offset = refine_start + r.pos as u64;
+    let refine_end = data_offset + codes_bytes_len;
+    if refine_end + 4 != stream.total_len {
+        return Err(Error::Integrity(format!(
+            "IxRF refine_index end ({refine_end}) + 4 != stream total_len ({})",
+            stream.total_len
+        )));
+    }
+
+    // Read trailing 4-byte `k_factor: f32` (reusing `buf` if already in range!)
+    let default_k_factor = if refine_end + 4 <= probe_end {
+        let local = (refine_end - refine_start) as usize;
+        f32::from_le_bytes(buf[local..local + 4].try_into().unwrap())
+    } else {
+        let tail = stream.read_range(client, refine_end, refine_end + 4).await?;
+        if tail.len() != 4 {
+            return Err(Error::Integrity("truncated IxRF k_factor".into()));
+        }
+        f32::from_le_bytes(tail[0..4].try_into().unwrap())
+    };
+
+    Ok(RefineIndexSpan {
+        data_offset,
+        row_stride,
+        ntotal: rf_ntotal,
+        encoding,
+        default_k_factor: if default_k_factor.is_finite() && default_k_factor >= 1.0 {
+            default_k_factor
+        } else {
+            1.0
+        },
     })
 }
 
@@ -1257,6 +1788,200 @@ fn l2_sq_sq8(
     sum
 }
 
+/// Per-cluster query factors precomputed once per probed cluster for RaBitQ scoring
+/// (exact mirror of `faiss::RaBitDistanceComputer::set_query` with `qb = 0` float queries).
+struct RaBitQClusterQuery {
+    rot_q: Vec<f32>,
+    qr_to_c_l2sqr: f32,
+    c1: f32,
+    c34: f32,
+    qr_norm_l2sqr: f32,
+    q_dot_c: f32,
+}
+
+impl RaBitQClusterQuery {
+    fn new(
+        q_search: &[f32],
+        centroid: Option<&[f32]>,
+        qr_norm_l2sqr: f32,
+        is_ip: bool,
+    ) -> Self {
+        let d = q_search.len();
+        let mut rot_q = Vec::with_capacity(d);
+        let mut qr_to_c_l2sqr = 0.0f32;
+        let mut sum_q = 0.0f32;
+        match centroid {
+            Some(c) => {
+                for (&qx, &cx) in q_search.iter().zip(c.iter()) {
+                    let diff = qx - cx;
+                    rot_q.push(diff);
+                    qr_to_c_l2sqr += diff * diff;
+                    sum_q += diff;
+                }
+            }
+            None => {
+                for &qx in q_search {
+                    rot_q.push(qx);
+                    qr_to_c_l2sqr += qx * qx;
+                    sum_q += qx;
+                }
+            }
+        }
+        let inv_d = if d == 0 { 1.0 } else { 1.0 / (d as f32).sqrt() };
+        let q_dot_c = if is_ip {
+            centroid.map_or(0.0, |c| dot_f32(q_search, c))
+        } else {
+            0.0
+        };
+        Self {
+            rot_q,
+            qr_to_c_l2sqr,
+            c1: 2.0 * inv_d,
+            c34: sum_q * inv_d,
+            qr_norm_l2sqr,
+            q_dot_c,
+        }
+    }
+}
+
+/// Exact 1-bit RaBitQ distance (`IwrQ` / `Iwrq`) mirroring `RaBitDistanceComputer::distance_to_code_1bit_impl`.
+#[inline]
+fn score_rabitq_1bit(qfac: &RaBitQClusterQuery, code: &[u8], dim: usize, is_ip: bool) -> f32 {
+    let sign_bytes = dim.div_ceil(8);
+    let or_minus_c_l2sqr = f32::from_le_bytes(code[sign_bytes..sign_bytes + 4].try_into().unwrap());
+    let dp_multiplier =
+        f32::from_le_bytes(code[sign_bytes + 4..sign_bytes + 8].try_into().unwrap());
+
+    let mut dot_qo = 0.0f32;
+    for (i, &rq) in qfac.rot_q.iter().enumerate() {
+        if ((code[i / 8] >> (i % 8)) & 1) != 0 {
+            dot_qo += rq;
+        }
+    }
+    let final_dot = qfac.c1 * dot_qo - qfac.c34;
+    let pre_dist = or_minus_c_l2sqr + qfac.qr_to_c_l2sqr - 2.0 * dp_multiplier * final_dot;
+    if is_ip {
+        -0.5 * (pre_dist - qfac.qr_norm_l2sqr)
+    } else {
+        pre_dist.max(0.0)
+    }
+}
+
+/// Exact multi-bit RaBitQ distance (`Iwrr`, `nb_bits in 2..=9`) mirroring
+/// `faiss::rabitq_utils::compute_full_multibit_distance`.
+#[inline]
+fn score_rabitq_multibit(
+    qfac: &RaBitQClusterQuery,
+    code: &[u8],
+    dim: usize,
+    nb_bits: usize,
+    is_ip: bool,
+) -> f32 {
+    let ex_bits = nb_bits - 1;
+    let sign_bytes = dim.div_ceil(8);
+    // SignBitFactorsWithError is 3 x f32 = 12 bytes
+    let ex_offset = sign_bytes + 12;
+    let ex_bytes = (dim * ex_bits).div_ceil(8);
+    let ex_code = &code[ex_offset..ex_offset + ex_bytes];
+    let ex_fac_off = ex_offset + ex_bytes;
+    let f_add_ex = f32::from_le_bytes(code[ex_fac_off..ex_fac_off + 4].try_into().unwrap());
+    let f_rescale_ex =
+        f32::from_le_bytes(code[ex_fac_off + 4..ex_fac_off + 8].try_into().unwrap());
+
+    let cb = -(((1usize << ex_bits) as f32) - 0.5);
+    let mut ex_ip = 0.0f32;
+    if ex_bits == 8 {
+        for (i, &rq) in qfac.rot_q.iter().enumerate() {
+            let sb = ((code[i / 8] >> (i % 8)) & 1) as usize;
+            let ex_val = ex_code[i] as usize;
+            ex_ip += rq * ((((sb << 8) + ex_val) as f32) + cb);
+        }
+    } else {
+        let mask = (1u64 << ex_bits) - 1;
+        for (i, &rq) in qfac.rot_q.iter().enumerate() {
+            let sb = ((code[i / 8] >> (i % 8)) & 1) as usize;
+            let bit_pos = i * ex_bits;
+            let byte_idx = bit_pos / 8;
+            let bit_off = bit_pos % 8;
+            let mut win = [0u8; 8];
+            let avail = ex_code.len().saturating_sub(byte_idx).min(8);
+            win[..avail].copy_from_slice(&ex_code[byte_idx..byte_idx + avail]);
+            let raw = u64::from_le_bytes(win);
+            let ex_val = ((raw >> bit_off) & mask) as usize;
+            ex_ip += rq * ((((sb << ex_bits) + ex_val) as f32) + cb);
+        }
+    }
+
+    let qr_base = if is_ip {
+        qfac.q_dot_c
+    } else {
+        qfac.qr_to_c_l2sqr
+    };
+    let dist = qr_base + f_add_ex + f_rescale_ex * ex_ip;
+    if is_ip { dist } else { dist.max(0.0) }
+}
+
+/// Score a single candidate vector fetched from `IxRF::refine_index` (`FLAT`/`SQ8`/`FP16`/`BF16`/`INT8`).
+#[inline]
+fn score_refine_vector(q: &[f32], row: &[u8], encoding: &RefineEncoding, is_ip: bool) -> f32 {
+    match encoding {
+        RefineEncoding::FlatFp32 => {
+            if is_ip {
+                dot_f32_le_bytes(q, row)
+            } else {
+                l2_sq_f32_le_bytes(q, row)
+            }
+        }
+        RefineEncoding::Sq8 { vmin, vdiff } => {
+            if is_ip {
+                dot_sq8(q, row, vmin, vdiff, None)
+            } else {
+                l2_sq_sq8(q, row, vmin, vdiff, None)
+            }
+        }
+        RefineEncoding::Fp16 => {
+            let mut sum = 0.0f32;
+            for (&qx, chunk) in q.iter().zip(row.chunks_exact(2)) {
+                let vx = half::f16::from_bits(u16::from_le_bytes(chunk.try_into().unwrap())).to_f32();
+                if is_ip {
+                    sum += qx * vx;
+                } else {
+                    let d = qx - vx;
+                    sum += d * d;
+                }
+            }
+            sum
+        }
+        RefineEncoding::Bf16 => {
+            let mut sum = 0.0f32;
+            for (&qx, chunk) in q.iter().zip(row.chunks_exact(2)) {
+                let vx =
+                    half::bf16::from_bits(u16::from_le_bytes(chunk.try_into().unwrap())).to_f32();
+                if is_ip {
+                    sum += qx * vx;
+                } else {
+                    let d = qx - vx;
+                    sum += d * d;
+                }
+            }
+            sum
+        }
+        RefineEncoding::Int8Signed => {
+            let mut sum = 0.0f32;
+            for (&qx, &b) in q.iter().zip(row.iter()) {
+                let vx = (b as i8) as f32;
+                if is_ip {
+                    sum += qx * vx;
+                } else {
+                    let d = qx - vx;
+                    sum += d * d;
+                }
+            }
+            sum
+        }
+    }
+}
+
 /// Extract optional `nprobe` integer from a Knowhere JSON `search_params` string.
 pub fn extract_nprobe_from_params(search_params_json: Option<&str>) -> Option<usize> {
     let raw = search_params_json?.trim();
@@ -1268,6 +1993,19 @@ pub fn extract_nprobe_from_params(search_params_json: Option<&str>) -> Option<us
         .and_then(|v| v.as_u64())
         .filter(|&n| n > 0)
         .map(|n| n as usize)
+}
+
+/// Extract optional `refine_k` float from a Knowhere JSON `search_params` string.
+pub fn extract_refine_k_from_params(search_params_json: Option<&str>) -> Option<f32> {
+    let raw = search_params_json?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    val.get("refine_k")
+        .and_then(|v| v.as_f64())
+        .map(|k| k as f32)
+        .filter(|&k| k.is_finite() && k >= 1.0)
 }
 
 #[cfg(test)]
@@ -1369,7 +2107,10 @@ mod tests {
             let cold = ColdIvfIndex::open_cached(&client, "seg", &info)
                 .await
                 .unwrap();
-            let cold_hits = cold.search(&client, &query, 5, Some(4), None).await.unwrap();
+            let cold_hits = cold
+                .search(&client, &query, 5, Some(4), None, None)
+                .await
+                .unwrap();
             assert_eq!(cold_hits.len(), 5);
 
             // Top-5 IDs must match Knowhere C++ exactly across L2, IP, and COSINE!
@@ -1400,7 +2141,174 @@ mod tests {
             let mut excl = vec![0u8; nrows.div_ceil(8)];
             excl[top1 / 8] |= 1u8 << (top1 % 8);
             let filtered = cold
-                .search(&client, &query, 5, Some(4), Some(&excl))
+                .search(&client, &query, 5, Some(4), None, Some(&excl))
+                .await
+                .unwrap();
+            assert!(
+                !filtered.iter().any(|(r, _)| *r == top1 as u64),
+                "excluded top-1 row {top1} must not appear"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_ivf_rabitq_matches_knowhere_with_and_without_refine() {
+        let _guard = crate::local_search::global_index_stats_test_lock().lock().await;
+        let dim = 64usize;
+        let nrows = 512usize;
+        let mut flat_vecs = Vec::with_capacity(nrows * dim);
+        for i in 0..nrows {
+            let cluster = i % 16;
+            for d in 0..dim {
+                let base = if (d / 4) == cluster { 10.0 } else { 0.3 };
+                let jitter = ((i * 11 + d * 17) % 89) as f32 * 0.015;
+                flat_vecs.push(base + jitter);
+            }
+        }
+        let vbuf = VectorBuffer::Fp32 {
+            data: flat_vecs.clone(),
+            rows: nrows,
+            dim,
+        };
+        let query: Vec<f32> = flat_vecs[42 * dim..43 * dim].to_vec();
+        let qbuf = VectorBuffer::Fp32 {
+            data: query.clone(),
+            rows: 1,
+            dim,
+        };
+
+        // Cover 1-bit (`IwrQ`), multi-bit (`Iwrr` rbq_bits=4), and 3-RTT `IxRF` Refine (`FLAT`, `SQ8`, `FP16`),
+        // across L2 & COSINE and single-file & multi-slice `SLICE_META`!
+        let cases: &[(&str, u8, Option<&str>, bool)] = &[
+            ("L2", 1, None, false),
+            ("COSINE", 1, None, true),
+            ("L2", 4, None, false),
+            ("L2", 1, Some("FLAT"), false),
+            ("COSINE", 1, Some("SQ8"), true),
+            ("L2", 1, Some("FP16"), false),
+        ];
+
+        for &(metric, rbq_bits, refine_type, sliced) in cases {
+            let kh = KnowhereIndex::create("IVF_RABITQ", KnowhereDType::Fp32, 0).unwrap();
+            let build_params = match refine_type {
+                Some(rt) => format!(
+                    r#"{{"metric_type":"{metric}","nlist":16,"rbq_bits":{rbq_bits},"refine":true,"refine_type":"{rt}"}}"#
+                ),
+                None => format!(
+                    r#"{{"metric_type":"{metric}","nlist":16,"rbq_bits":{rbq_bits},"refine":false}}"#
+                ),
+            };
+            kh.build(&vbuf, &build_params).unwrap();
+
+            let refine_k = refine_type.map(|_| 4.0f32);
+            let search_params = match refine_k {
+                Some(rk) => format!(
+                    r#"{{"metric_type":"{metric}","nprobe":4,"rbq_bits_query":0,"refine_k":{rk}}}"#
+                ),
+                None => format!(r#"{{"metric_type":"{metric}","nprobe":4,"rbq_bits_query":0}}"#),
+            };
+            let kh_res = kh.search(&qbuf, None, 5, &search_params).unwrap();
+            let kh_hits = kh_res.hits_for_query(0);
+            assert_eq!(kh_hits.len(), 5);
+
+            let binset = kh.serialize().unwrap();
+            let entries = binset.to_entries().unwrap();
+            let tmp = tempfile::tempdir().unwrap();
+            let mut file_keys = Vec::new();
+            let build_id = 300 + rbq_bits as i64;
+            if sliced {
+                let sliced_map = disassemble_entries(entries, 8192);
+                for (k, v) in sliced_map {
+                    let wrapped = encode_milvus_index_binlog(&v, build_id);
+                    std::fs::write(tmp.path().join(&k), &wrapped).unwrap();
+                    file_keys.push(k);
+                }
+            } else {
+                for (k, v) in entries {
+                    let wrapped = encode_milvus_index_binlog(&v, build_id);
+                    std::fs::write(tmp.path().join(&k), &wrapped).unwrap();
+                    file_keys.push(k);
+                }
+            }
+
+            let client =
+                StorageClient::open(tmp.path().to_str().unwrap(), &StorageOptions::default())
+                    .unwrap();
+            let mut props = HashMap::new();
+            props.insert("metric_type".into(), metric.into());
+            let info = ManifestIndexInfo {
+                column_name: "vec".into(),
+                index_name: "idx_rbq".into(),
+                index_type: "IVF_RABITQ".into(),
+                path: String::new(),
+                field_id: 100,
+                index_id: 2,
+                build_id,
+                index_version: 1,
+                num_rows: nrows as i64,
+                serialized_size: 0,
+                mem_size: 0,
+                current_index_version: 0,
+                current_scalar_index_version: 0,
+                index_store_path_version: 0,
+                index_file_keys: file_keys,
+                properties: props,
+            };
+
+            reset_cold_ivf_stats();
+            clear_cold_ivf_cache();
+            let cold = ColdIvfIndex::open_cached(&client, "seg", &info)
+                .await
+                .unwrap();
+            assert_eq!(cold.index_type_label(), "IVF_RABITQ");
+            assert_eq!(cold.refine.is_some(), refine_type.is_some());
+
+            let cold_hits = cold
+                .search(&client, &query, 5, Some(4), refine_k, None)
+                .await
+                .unwrap();
+            assert_eq!(cold_hits.len(), 5);
+
+            let kh_ids: Vec<u64> = kh_hits.iter().map(|(id, _)| *id as u64).collect();
+            let cold_ids: Vec<u64> = cold_hits.iter().map(|(id, _)| *id).collect();
+            assert_eq!(
+                cold_ids[0], kh_ids[0],
+                "IVF_RABITQ/{metric} rbq_bits={rbq_bits} refine={refine_type:?} sliced={sliced} top-1 mismatch (cold={cold_ids:?}, kh={kh_ids:?})"
+            );
+            let mut kh_sorted = kh_ids.clone();
+            let mut cold_sorted = cold_ids.clone();
+            kh_sorted.sort_unstable();
+            cold_sorted.sort_unstable();
+            assert_eq!(
+                cold_sorted, kh_sorted,
+                "IVF_RABITQ/{metric} rbq_bits={rbq_bits} refine={refine_type:?} sliced={sliced} top-5 set must match Knowhere C++ (cold={cold_hits:?}, kh={kh_hits:?})!"
+            );
+            for ((_, cd), (_, kd)) in cold_hits.iter().zip(kh_hits.iter()) {
+                assert!(
+                    (cd - kd).abs() < 1e-3,
+                    "IVF_RABITQ/{metric} rbq_bits={rbq_bits} refine={refine_type:?} distance mismatch: cold={cd} vs kh={kd}"
+                );
+            }
+            if refine_type.is_some() {
+                assert_eq!(cold_ids[0], 42, "refined IVF_RABITQ must hit exact row 42");
+            }
+
+            let st = cold_ivf_stats();
+            assert_eq!(st.searches, 1);
+            assert_eq!(st.lists_probed, 4);
+            assert!(
+                st.bytes_read < st.total_index_bytes / 2,
+                "IVF_RABITQ/{metric} refine={refine_type:?} expected <50% bytes read, got {}/{}",
+                st.bytes_read,
+                st.total_index_bytes
+            );
+
+            // Verify tombstone exclusion on IVF_RABITQ (including 3-RTT refine!)
+            let top1 = cold_ids[0] as usize;
+            let mut excl = vec![0u8; nrows.div_ceil(8)];
+            excl[top1 / 8] |= 1u8 << (top1 % 8);
+            let filtered = cold
+                .search(&client, &query, 5, Some(4), refine_k, Some(&excl))
                 .await
                 .unwrap();
             assert!(
