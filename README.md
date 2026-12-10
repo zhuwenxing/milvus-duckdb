@@ -228,18 +228,21 @@ docker buildx build --target verify-live \
 
 ---
 
-## Cold-Tier Benchmarks (`50,000 × 768-D`, Direct S3 + etcd)
+## Cold-Tier Benchmarks (`1,000,000 × 768-D`, Direct S3 + etcd)
 
-Measured directly against in-cluster Milvus 3.0 MinIO S3 + etcd MetaStore (**zero Proxy traffic, zero Snapshots, zero QueryNode RAM**, `nlist=256, nprobe=16, top_k=10`). See [**Cold-Tier Benchmarks**](docs/benchmarks.md) for full methodology, before/after hot-path optimization breakdown, and reproduction commands.
+Measured directly against in-cluster Milvus 3.0 MinIO S3 + etcd MetaStore (**zero Proxy traffic, zero Snapshots, zero QueryNode RAM**, 3 segments, `nlist=1024, nprobe=32, top_k=10`). See [**Cold-Tier Benchmarks**](docs/benchmarks.md) for the full 1M & 50K tables, Nibble-LUT & `t4` A/B analysis, and reproduction commands.
 
-| Index | Mode | Cold S3 (ms) | Hot P50 (ms) | Hot P95 (ms) | Read / Q | I/O Saved | Peak RSS | Recall@10 |
+| Index | Mode | Cold S3 (ms) | Warm NVMe (ms) | Hot P50 (ms) | Read / Q | I/O Saved | Peak RSS | Recall@10 |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `IVF_RABITQ (1-bit + SQ8 Refine)` | **2/3-RTT Range-Read** | **385.9** | **13.79** | **43.95** | **1.18 MiB** | **97.4%** | **305.6 MiB** | **94.5%** |
-| `IVF_RABITQ (1-bit + SQ8 Refine)` | Full Knowhere Load | 425.7 | 67.39 | 97.13 | Full (45.2 MiB) | 0.0% | 379.8 MiB | 94.5% |
-| `IVF_SQ8` | **2/3-RTT Range-Read** | **332.7** | 27.32 | 60.62 | **7.39 MiB** | **80.4%** | **297.9 MiB** | **98.5%** |
-| `IVF_FLAT` | **2/3-RTT Range-Read** | **295.1** | 23.11 | 54.23 | **29.3 MiB** | **80.1%** | **389.5 MiB** | **100.0%** |
-| `IVF_FLAT` | Full Knowhere Load | 591.8 | 13.96 | 44.97 | Full (147.6 MiB) | 0.0% | 694.1 MiB | 100.0% |
-| `HNSW (M=16, efC=128)` | Full Knowhere Load | 519.9 | 10.72 | 53.01 | Full (~160 MiB) | 0.0% | 715.6 MiB | 100.0% |
+| `IVF_RABITQ (1-bit + SQ8 Refine)` | **2/3-RTT Range-Read** | **2,863.2** | **769.9** | **72.36** | **18.1 MiB** | **97.9%** | **729.1 MiB** | **96.0%** |
+| `IVF_RABITQ (1-bit + SQ8 Refine)` | Full Knowhere Load | 3,188.6 | 3,876.3 | 792.43 | Full (858.8 MiB) | 0.0% | 2,319.4 MiB | 96.0% |
+| `IVF_RABITQ (1-bit)` | **2/3-RTT Range-Read** | **551.6** | **524.2** | **53.27** | **17.9 MiB** | **85.8%** | **551.5 MiB** | 33.5% |
+| `IVF_SQ8` | **2/3-RTT Range-Read** | **1,218.2** | **1,225.2** | 231.83 | **119.3 MiB** | **84.1%** | **832.7 MiB** | **98.0%** |
+| `IVF_FLAT` | **2/3-RTT Range-Read** | **5,235.9** | **1,921.9** | 189.70 | **473.6 MiB** | **83.9%** | **1,383.3 MiB** | **100.0%** |
+| `IVF_FLAT` | Full Knowhere Load | 18,887.2 | 7,537.9 | 124.94 | Full (2.88 GiB) | 0.0% | 5,590.2 MiB | 100.0% |
+| `HNSW (M=16, efC=128)` | Full Knowhere Load | 23,526.7 | 6,867.5 | 103.82 | Full (~3.2 GiB) | 0.0% | 7,591.1 MiB | 96.5% |
+
+> On 1M × 768-D, `IVF_RABITQ (1-bit + SQ8 Refine)` saves **97.9% S3 I/O**, uses **10.4× less RAM** than `HNSW` (`729 MiB` vs `7.4 GiB`, or `551 MiB` / **13.8× less** with `MILVUS_DUCKDB_COLD_IVF_DIRECT_REFINE=1`), cuts Warm NVMe latency by **8.9×**, and beats `HNSW` on Hot P50 (`72.4 ms` vs `103.8 ms`) at **96.0% Recall@10**.
 
 ---
 

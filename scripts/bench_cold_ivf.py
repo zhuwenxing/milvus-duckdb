@@ -162,7 +162,8 @@ def percentile(values, p: float) -> float:
 
 
 def wait_index_finished(ep: str, col: str, idx_name: str, expected_rows: int, tok: str):
-    for _ in range(180):
+    t0 = time.time()
+    for attempt in range(900):
         desc = rest_post(
             ep,
             "/v2/vectordb/indexes/describe",
@@ -170,18 +171,24 @@ def wait_index_finished(ep: str, col: str, idx_name: str, expected_rows: int, to
             tok,
         )
         infos = desc.get("data") or []
-        if (
-            infos
-            and infos[0].get("indexState") == "Finished"
-            and int(infos[0].get("indexedRows", 0)) >= expected_rows
-        ):
-            return
-        time.sleep(1.5)
+        if infos:
+            state = infos[0].get("indexState", "")
+            indexed = int(infos[0].get("indexedRows", 0))
+            if state == "Finished" and indexed >= expected_rows:
+                return
+            if state == "Failed":
+                raise RuntimeError(f"Index {idx_name} failed: {infos[0]}")
+            if attempt > 0 and attempt % 10 == 0:
+                print(
+                    f"    Index {idx_name}: state={state} indexedRows={indexed:,}/{expected_rows:,} ({time.time() - t0:.0f}s)"
+                )
+        time.sleep(2.0)
     raise RuntimeError(f"Index {idx_name} did not finish within timeout")
 
 
 def wait_import_completed(ep: str, job_id: str, tok: str):
-    for attempt in range(240):
+    t0 = time.time()
+    for attempt in range(750):
         desc = rest_post(
             ep,
             "/v2/vectordb/jobs/import/describe",
@@ -196,9 +203,9 @@ def wait_import_completed(ep: str, job_id: str, tok: str):
             return
         if state == "Failed":
             raise RuntimeError(f"BulkImport job {job_id} Failed: {data}")
-        if attempt % 4 == 0:
-            print(f"    BulkImport job {job_id}: state={state} progress={progress}%")
-        time.sleep(1.5)
+        if attempt % 5 == 0:
+            print(f"    BulkImport job {job_id}: state={state} progress={progress}% ({time.time() - t0:.0f}s)")
+        time.sleep(2.0)
     raise RuntimeError(f"BulkImport job {job_id} timed out")
 
 
@@ -220,6 +227,17 @@ def main():
     ap.add_argument("--nprobe", type=int, default=16)
     ap.add_argument("--queries", type=int, default=20)
     ap.add_argument("--top-k", type=int, default=10)
+    ap.add_argument("--shard-rows", type=int, default=100000)
+    ap.add_argument("--l1-vector-mb", type=int, default=4096)
+    ap.add_argument("--l1-cold-ivf-mb", type=int, default=512)
+    ap.add_argument("--t4-mem-mb", type=int, default=256)
+    ap.add_argument("--t4-disk-mb", type=int, default=4096)
+    ap.add_argument("--skip-hnsw", action="store_true")
+    ap.add_argument(
+        "--indexes",
+        default="",
+        help="Optional comma-separated substring filter on index labels (e.g. 'IVF_FLAT,SQ8 Refine')",
+    )
     ap.add_argument("--collection", default="bench_cold_ivf_768d")
     args = ap.parse_args()
 
@@ -230,9 +248,32 @@ def main():
     idx_name = "idx_bench_vec"
     import_s3_key = f"bench_import/{col}/data.parquet"
     queries_json_path = f"/tmp/{col}_queries.json"
+    shards_json_path = f"/tmp/{col}_shards.json"
+    num_shards = max(1, (args.rows + args.shard_rows - 1) // args.shard_rows)
+    shards_cleaned = False
+
+    def cleanup_s3_shards():
+        nonlocal shards_cleaned
+        if shards_cleaned:
+            return
+        shards_cleaned = True
+        subprocess.run(
+            [
+                args.gen_parquet_bin,
+                "--delete",
+                "--s3-endpoint", args.s3_endpoint,
+                "--s3-bucket", args.s3_bucket,
+                "--s3-key", import_s3_key,
+                "--shards", str(num_shards),
+                "--s3-access-key", args.s3_access_key,
+                "--s3-secret-key", args.s3_secret_key,
+                "--s3-region", args.s3_region,
+            ],
+            check=False,
+        )
 
     print(
-        f"=== Generating & uploading {args.rows:,} x {args.dim}-D Parquet + exact Top-{args.top_k} ground truth ==="
+        f"=== Generating & uploading {args.rows:,} x {args.dim}-D Parquet ({num_shards} shard(s)) + exact Top-{args.top_k} ground truth ==="
     )
     gen_cmd = [
         args.gen_parquet_bin,
@@ -241,6 +282,7 @@ def main():
         "--clusters", str(args.nlist),
         "--queries", str(args.queries),
         "--top-k", str(args.top_k),
+        "--shard-rows", str(args.shard_rows),
         "--s3-endpoint", args.s3_endpoint,
         "--s3-bucket", args.s3_bucket,
         "--s3-key", import_s3_key,
@@ -248,10 +290,13 @@ def main():
         "--s3-secret-key", args.s3_secret_key,
         "--s3-region", args.s3_region,
         "--queries-out", queries_json_path,
+        "--shards-out", shards_json_path,
     ]
     subprocess.run(gen_cmd, check=True)
     with open(queries_json_path, "r") as qf:
         q_specs = json.load(qf)
+    with open(shards_json_path, "r") as sf:
+        shard_keys = json.load(sf)
     query_vecs = [item["query"] for item in q_specs]
     gt_sets = [set(int(x) for x in item["gt_l2_ids"][: args.top_k]) for item in q_specs]
 
@@ -261,7 +306,9 @@ def main():
         except Exception:
             pass
 
-        print(f"=== Creating collection {col} and BulkImporting s3://{args.s3_bucket}/{import_s3_key} ===")
+        print(
+            f"=== Creating collection {col} and BulkImporting {len(shard_keys)} Parquet shard(s) from s3://{args.s3_bucket}/bench_import/{col}/ ==="
+        )
         rest_post(
             ep,
             "/v2/vectordb/collections/create",
@@ -289,7 +336,7 @@ def main():
             "/v2/vectordb/jobs/import/create",
             {
                 "collectionName": col,
-                "files": [[import_s3_key]],
+                "files": [[k] for k in shard_keys],
             },
             tok,
         )
@@ -297,6 +344,8 @@ def main():
         assert job_id, f"missing jobId in import create response: {imp_resp}"
         wait_import_completed(ep, job_id, tok)
         print(f"  BulkImported {args.rows:,} rows in {time.time() - t_imp:.2f}s (ZERO Proxy JSON insert!)")
+        # Free temporary BulkImport Parquet objects immediately so S3/MinIO has plenty of headroom for indexes
+        cleanup_s3_shards()
 
         attach_stmt = (
             f"ATTACH STORAGE '{root_uri}' AS bench (\n"
@@ -325,8 +374,12 @@ def main():
                 {"nlist": args.nlist, "refine": True, "refine_type": "SQ8"},
                 [True, False],
             ),
-            ("HNSW (M=16, efC=128)", "HNSW", {"M": 16, "efConstruction": 128}, [False]),
         ]
+        if not args.skip_hnsw:
+            matrix.append(("HNSW (M=16, efC=128)", "HNSW", {"M": 16, "efConstruction": 128}, [False]))
+        if args.indexes.strip():
+            wanted = [tok.strip().lower() for tok in args.indexes.split(",") if tok.strip()]
+            matrix = [row for row in matrix if any(w in row[0].lower() for w in wanted)]
 
         results = []
         for label, idx_type, params, modes in matrix:
@@ -363,9 +416,11 @@ def main():
                 try:
                     base_env = {
                         "MILVUS_DUCKDB_T4_DIR": t4_dir,
-                        "MILVUS_DUCKDB_T4_MEM_MB": "256",
-                        "MILVUS_DUCKDB_T4_DISK_MB": "1024",
+                        "MILVUS_DUCKDB_T4_MEM_MB": str(args.t4_mem_mb),
+                        "MILVUS_DUCKDB_T4_DISK_MB": str(args.t4_disk_mb),
                         "MILVUS_DUCKDB_T4_PERSIST": "1",
+                        "MILVUS_DUCKDB_L1_VECTOR_MB": str(args.l1_vector_mb),
+                        "MILVUS_DUCKDB_L1_COLD_IVF_MB": str(args.l1_cold_ivf_mb),
                         "MILVUS_DUCKDB_COLD_IVF": "1" if cold_ivf_on else "0",
                         "MILVUS_DUCKDB_COLD_IVF_NPROBE": str(args.nprobe),
                         "MILVUS_DUCKDB_COLD_IVF_REFINE_K": "10",
@@ -399,14 +454,16 @@ def main():
                     )
                     warm_nvme_ms = w_timings[1][0]
 
-                    # Bytes read / saved per query (for Cold IVF mode)
+                    # Bytes read / saved per query across ALL segments (divide by args.queries, NOT segment searches!)
                     if cold_ivf_on and idx_stats and idx_stats.get("cold_ivf_searches", 0) > 0:
                         n_s = idx_stats["cold_ivf_searches"]
-                        b_read_q = idx_stats["cold_ivf_bytes_read"] / n_s
-                        b_saved_q = idx_stats["cold_ivf_bytes_saved"] / n_s
+                        num_segments = max(1, round(n_s / float(args.queries)))
+                        b_read_q = idx_stats["cold_ivf_bytes_read"] / float(args.queries)
+                        b_saved_q = idx_stats["cold_ivf_bytes_saved"] / float(args.queries)
                         b_total = b_read_q + b_saved_q
                         saved_pct = 100.0 * b_saved_q / b_total if b_total > 0 else 0.0
                     else:
+                        num_segments = None
                         b_read_q = None
                         b_total = None
                         saved_pct = 0.0
@@ -414,6 +471,7 @@ def main():
                     row = {
                         "index": label,
                         "mode": mode_tag,
+                        "segments": num_segments,
                         "cold_ms": round(cold_ms, 1),
                         "warm_nvme_ms": round(warm_nvme_ms, 1),
                         "hot_p50_ms": round(hot_p50, 2),
@@ -459,19 +517,7 @@ def main():
         except Exception:
             pass
         try:
-            subprocess.run(
-                [
-                    args.gen_parquet_bin,
-                    "--delete",
-                    "--s3-endpoint", args.s3_endpoint,
-                    "--s3-bucket", args.s3_bucket,
-                    "--s3-key", import_s3_key,
-                    "--s3-access-key", args.s3_access_key,
-                    "--s3-secret-key", args.s3_secret_key,
-                    "--s3-region", args.s3_region,
-                ],
-                check=False,
-            )
+            cleanup_s3_shards()
         except Exception:
             pass
 

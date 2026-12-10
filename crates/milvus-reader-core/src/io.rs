@@ -29,6 +29,10 @@ pub struct StorageOptions {
 #[derive(Clone)]
 pub struct StorageClient {
     store: Arc<dyn ObjectStore>,
+    /// Underlying uncached object store (before `t4` 1 MiB block wrapping), used for
+    /// tiny scattered point reads (e.g., 4 KiB binlog probes & 768 B IxRF refine rows)
+    /// where 1 MiB block alignment would cause >100× read amplification and cache pollution.
+    raw_store: Arc<dyn ObjectStore>,
     /// Root prefix inside `store` (no leading or trailing slash).
     root_prefix: String,
     /// Original URI/path string for diagnostics.
@@ -43,7 +47,9 @@ impl StorageClient {
     pub fn open(uri_or_path: &str, opts: &StorageOptions) -> Result<Self> {
         let trimmed = uri_or_path.trim().trim_end_matches('/');
         if trimmed.is_empty() {
-            return Err(Error::InvalidArgument("storage path cannot be empty".into()));
+            return Err(Error::InvalidArgument(
+                "storage path cannot be empty".into(),
+            ));
         }
 
         if let Some((bucket, prefix, uri_endpoint)) = parse_s3_compatible_uri(trimmed)? {
@@ -68,9 +74,7 @@ impl StorageClient {
             if let Some(token) = &opts.session_token {
                 builder = builder.with_token(token);
             }
-            if opts.allow_http
-                || effective_endpoint.is_some_and(|e| e.starts_with("http://"))
-            {
+            if opts.allow_http || effective_endpoint.is_some_and(|e| e.starts_with("http://")) {
                 builder = builder.with_allow_http(true);
             }
             if opts.virtual_hosted_style {
@@ -86,12 +90,13 @@ impl StorageClient {
                     opts.region.as_deref().unwrap_or(""),
                     opts.access_key_id.as_deref().unwrap_or(""),
                 );
-                crate::t4_cache::wrap_remote_store_with_t4(&registry_key, raw_store)
+                crate::t4_cache::wrap_remote_store_with_t4(&registry_key, Arc::clone(&raw_store))
             };
             #[cfg(not(all(unix, feature = "t4-cache")))]
-            let store = raw_store;
+            let store = Arc::clone(&raw_store);
             return Ok(Self {
                 store,
+                raw_store,
                 root_prefix: prefix,
                 root_uri: trimmed.to_string(),
                 local_root: None,
@@ -113,9 +118,11 @@ impl StorageClient {
             local_path
         };
 
-        let store = Arc::new(LocalFileSystem::new_with_prefix(&canonical)?);
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&canonical)?);
+        let raw_store = Arc::clone(&store);
         Ok(Self {
             store,
+            raw_store,
             root_prefix: String::new(),
             root_uri: canonical.to_string_lossy().into_owned(),
             local_root: Some(canonical.to_string_lossy().into_owned()),
@@ -170,6 +177,14 @@ impl StorageClient {
         Ok(self.store.get_range(&path, start..end).await?)
     }
 
+    /// Read a tiny byte range `[start, end)` directly from the raw object store, bypassing
+    /// `t4`'s 1 MiB block rounding to prevent read amplification & cache pollution on
+    /// scattered point reads (e.g., 4 KiB binlog probes and 768 B IxRF refine rows).
+    pub async fn get_range_direct(&self, relative: &str, start: u64, end: u64) -> Result<Bytes> {
+        let path = self.resolve(relative);
+        Ok(self.raw_store.get_range(&path, start..end).await?)
+    }
+
     /// Check object existence and return its byte length.
     pub async fn head_size(&self, relative: &str) -> Result<u64> {
         let path = self.resolve(relative);
@@ -211,8 +226,13 @@ impl StorageClient {
 /// - `s3a://<bucket>[/<prefix>]` -> `(bucket, prefix, None)`
 /// - `minio://<host>:<port>/<bucket>[/<prefix>]` -> `(bucket, prefix, Some("http://<host>:<port>"))`
 /// - `minio://<bucket>[/<prefix>]` (when authority has no `:` or `.`) -> `(bucket, prefix, None)`
-pub(crate) fn parse_s3_compatible_uri(uri: &str) -> Result<Option<(String, String, Option<String>)>> {
-    if let Some(rest) = uri.strip_prefix("s3://").or_else(|| uri.strip_prefix("s3a://")) {
+pub(crate) fn parse_s3_compatible_uri(
+    uri: &str,
+) -> Result<Option<(String, String, Option<String>)>> {
+    if let Some(rest) = uri
+        .strip_prefix("s3://")
+        .or_else(|| uri.strip_prefix("s3a://"))
+    {
         let (bucket, prefix) = match rest.find('/') {
             Some(idx) => (&rest[..idx], rest[idx + 1..].trim_matches('/')),
             None => (rest, ""),
@@ -229,7 +249,9 @@ pub(crate) fn parse_s3_compatible_uri(uri: &str) -> Result<Option<(String, Strin
         let second = parts.next();
         let third = parts.next();
         if first.is_empty() {
-            return Err(Error::InvalidArgument(format!("missing authority/bucket in {uri}")));
+            return Err(Error::InvalidArgument(format!(
+                "missing authority/bucket in {uri}"
+            )));
         }
         // Milvus 3.0 DescribeSnapshot returns `minio://<host>:<port>/<bucket>/<key>`
         // (e.g. `minio://milvus-minio.ns:9000/my-bucket/files/snapshots/...`).
@@ -240,7 +262,11 @@ pub(crate) fn parse_s3_compatible_uri(uri: &str) -> Result<Option<(String, Strin
             }
             let prefix = third.unwrap_or("").trim_matches('/');
             let endpoint = format!("http://{first}");
-            return Ok(Some((bucket.to_string(), prefix.to_string(), Some(endpoint))));
+            return Ok(Some((
+                bucket.to_string(),
+                prefix.to_string(),
+                Some(endpoint),
+            )));
         }
         let prefix = match (second, third) {
             (Some(s), Some(t)) => format!("{s}/{t}").trim_matches('/').to_string(),
@@ -258,7 +284,9 @@ pub(crate) fn parse_s3_compatible_uri(uri: &str) -> Result<Option<(String, Strin
 pub(crate) fn split_object_store_uri_at_bucket(uri: &str) -> Result<Option<(String, String)>> {
     if let Some(rest) = uri.strip_prefix("s3://") {
         let Some(idx) = rest.find('/') else {
-            return Err(Error::InvalidArgument(format!("missing object key in {uri}")));
+            return Err(Error::InvalidArgument(format!(
+                "missing object key in {uri}"
+            )));
         };
         let bucket = &rest[..idx];
         let key = rest[idx + 1..].trim_start_matches('/');
@@ -266,7 +294,9 @@ pub(crate) fn split_object_store_uri_at_bucket(uri: &str) -> Result<Option<(Stri
     }
     if let Some(rest) = uri.strip_prefix("s3a://") {
         let Some(idx) = rest.find('/') else {
-            return Err(Error::InvalidArgument(format!("missing object key in {uri}")));
+            return Err(Error::InvalidArgument(format!(
+                "missing object key in {uri}"
+            )));
         };
         let bucket = &rest[..idx];
         let key = rest[idx + 1..].trim_start_matches('/');
@@ -286,7 +316,9 @@ pub(crate) fn split_object_store_uri_at_bucket(uri: &str) -> Result<Option<(Stri
             return Ok(Some((format!("minio://{first}/{bucket}"), key.to_string())));
         }
         let Some(idx) = rest.find('/') else {
-            return Err(Error::InvalidArgument(format!("missing object key in {uri}")));
+            return Err(Error::InvalidArgument(format!(
+                "missing object key in {uri}"
+            )));
         };
         let bucket = &rest[..idx];
         let key = rest[idx + 1..].trim_start_matches('/');
@@ -301,7 +333,8 @@ mod tests {
 
     #[test]
     fn parses_real_milvus_v3_minio_and_s3_uris() {
-        let uri = "minio://milvus-minio.default:9000/milvus-bucket/files/snapshots/4709/metadata/1.json";
+        let uri =
+            "minio://milvus-minio.default:9000/milvus-bucket/files/snapshots/4709/metadata/1.json";
         let (bucket, prefix, ep) = parse_s3_compatible_uri(uri).unwrap().unwrap();
         assert_eq!(bucket, "milvus-bucket");
         assert_eq!(prefix, "files/snapshots/4709/metadata/1.json");

@@ -143,6 +143,12 @@ fn env_cold_ivf_refine_k() -> Option<f32> {
         .filter(|&k| k.is_finite() && k >= 1.0)
 }
 
+fn env_cold_ivf_direct_refine() -> bool {
+    std::env::var("MILVUS_DUCKDB_COLD_IVF_DIRECT_REFINE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ColdIvfCacheKey {
     root_uri: String,
@@ -193,8 +199,29 @@ struct SliceMetaEntry {
 }
 
 impl LogicalIndexStream {
-    /// Read `[start, end)` from the logical stream, spanning multiple slices if necessary.
+    /// Read `[start, end)` from the logical stream through `t4`, spanning multiple slices if needed.
     async fn read_range(&self, client: &StorageClient, start: u64, end: u64) -> Result<Vec<u8>> {
+        self.read_range_impl(client, start, end, false).await
+    }
+
+    /// Read a tiny scattered range `[start, end)` directly from object storage (bypassing `t4`
+    /// 1 MiB block alignment) to eliminate >100× read amplification on IxRF point refine reads.
+    async fn read_range_direct(
+        &self,
+        client: &StorageClient,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>> {
+        self.read_range_impl(client, start, end, true).await
+    }
+
+    async fn read_range_impl(
+        &self,
+        client: &StorageClient,
+        start: u64,
+        end: u64,
+        direct: bool,
+    ) -> Result<Vec<u8>> {
         let clamped_end = end.min(self.total_len);
         if start >= clamped_end {
             return Ok(Vec::new());
@@ -217,9 +244,15 @@ impl LogicalIndexStream {
             let take_end = clamped_end.min(span_end);
             let local_start = sp.payload_start + (cur - sp.logical_start);
             let local_end = sp.payload_start + (take_end - sp.logical_start);
-            let chunk = client
-                .get_range(&sp.rel_path, local_start, local_end)
-                .await?;
+            let chunk = if direct {
+                client
+                    .get_range_direct(&sp.rel_path, local_start, local_end)
+                    .await?
+            } else {
+                client
+                    .get_range(&sp.rel_path, local_start, local_end)
+                    .await?
+            };
             out.extend_from_slice(&chunk);
             cur = take_end;
             idx += 1;
@@ -229,6 +262,8 @@ impl LogicalIndexStream {
 }
 
 /// Probe the first 4 KiB of one Milvus index object to determine `(payload_start, payload_len)`.
+/// Uses `get_range_direct` so probing 100+ `SLICE_META` slices reads 4 KiB/slice instead of
+/// triggering 1 MiB `t4` block fetches per slice (256× less cold-open S3 traffic).
 /// Rejects Parquet-wrapped (`PAR1`) or encrypted (`edek`) files so caller cleanly falls back.
 async fn probe_single_object_span(client: &StorageClient, rel_path: &str) -> Result<(u64, u64)> {
     let file_size = client.head_size(rel_path).await?;
@@ -238,7 +273,7 @@ async fn probe_single_object_span(client: &StorageClient, rel_path: &str) -> Res
         )));
     }
     let probe_end = file_size.min(BINLOG_HEADER_PROBE_BYTES);
-    let head = client.get_range(rel_path, 0, probe_end).await?;
+    let head = client.get_range_direct(rel_path, 0, probe_end).await?;
     let magic = i32::from_le_bytes(head[0..4].try_into().unwrap());
     if magic != MILVUS_BINLOG_MAGIC {
         // Raw Knowhere/Faiss binary directly on object storage
@@ -896,11 +931,24 @@ impl ColdIvfIndex {
                     }
                 }
 
+                // Default to `t4` RAM/NVMe cache for RTT 3 refine reads so hot/warm queries avoid
+                // repeated small S3 HTTP round-trips (72 ms Hot P50 vs 313 ms uncached at 1M rows).
+                // Set `MILVUS_DUCKDB_COLD_IVF_DIRECT_REFINE=1` on strict low-RAM cold-only pods
+                // to bypass `t4` 1 MiB block rounding for small (< 128 KiB) refine point reads.
+                const DIRECT_REFINE_THRESHOLD_BYTES: u64 = 128 * 1024;
+                let direct_refine = env_cold_ivf_direct_refine();
                 let rf_futs = groups.iter().map(|g| async move {
-                    let bytes = self
-                        .stream
-                        .read_range(client, g.start_offset, g.end_offset)
-                        .await?;
+                    let bytes = if direct_refine
+                        && g.end_offset - g.start_offset < DIRECT_REFINE_THRESHOLD_BYTES
+                    {
+                        self.stream
+                            .read_range_direct(client, g.start_offset, g.end_offset)
+                            .await?
+                    } else {
+                        self.stream
+                            .read_range(client, g.start_offset, g.end_offset)
+                            .await?
+                    };
                     Ok::<Vec<u8>, Error>(bytes)
                 });
                 let rf_bufs = try_join_all(rf_futs).await?;

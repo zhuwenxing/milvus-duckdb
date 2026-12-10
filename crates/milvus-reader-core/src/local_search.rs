@@ -831,8 +831,13 @@ fn build_search_params_json(
         map.entry("ef".to_string())
             .or_insert_with(|| serde_json::json!((top_k * 2).max(64)));
     } else if upper.starts_with("IVF") || upper == "BIN_IVF_FLAT" {
+        let default_nprobe = std::env::var("MILVUS_DUCKDB_COLD_IVF_NPROBE")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(16);
         map.entry("nprobe".to_string())
-            .or_insert_with(|| serde_json::json!(16));
+            .or_insert_with(|| serde_json::json!(default_nprobe));
         if upper == "IVF_RABITQ"
             && let Ok(rk) = std::env::var("MILVUS_DUCKDB_COLD_IVF_REFINE_K")
             && let Ok(v) = rk.trim().parse::<f64>()
